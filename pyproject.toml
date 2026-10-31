@@ -1,0 +1,94 @@
+[project]
+name = "air-combat"
+version = "0.1.0"
+description = "第5回空戦AIチャレンジ(ユース部門)"
+readme = "README.md"
+# シミュレータ(libCore.so)が libpython3.10 にリンクされているため 3.10 固定
+requires-python = ">=3.10,<3.11"
+dependencies = [
+    # シミュレータ本体と依存プラグイン(配布whl。[tool.uv.sources] でパス指定)
+    "ASRCAISim1",
+    "BasicAgentUtility",
+    "BasicAirToAirCombatModels01",
+    "r8_contest_models",
+    "Supervised",
+    "MatchMaker",
+    "rayUtility",
+    "HandyRLUtility",
+    "torch_truncnorm",
+    # import ASRCAISim1 時に必要
+    "setuptools",
+    # 学習(HandyRL サンプル)
+    "torch==2.7.0",
+    "ray[default,tune,rllib]==2.46.0",
+    "tensorboard>=2.13",
+    "psutil",
+    "cloudpickle",
+    "pyyaml>=6.0",
+    # 評価環境に合わせる(torch以外は厳密一致不要だが揃えておく)
+    "numpy<2",
+    "pandas==2.1.4",
+    "scikit-learn==1.6.1",
+    "lightgbm==4.5.0",
+    "timeout-decorator==0.5.0",
+    "opencv-python-headless==4.11.0.86",
+    # SIGNATE CLI(データDL / 投稿)
+    "signate>=0.13.1",
+    # 可視化 / Notebook / 進捗
+    "matplotlib>=3.8",
+    "jupyterlab>=4.0",
+    "ipykernel>=6.29",
+    "ipywidgets>=8.1",
+    "tqdm>=4.66",
+]
+
+[dependency-groups]
+# 開発用
+dev = [
+    "pytest>=8",
+    "hypothesis>=6",
+    "ruff>=0.6",
+]
+# RL 学習用(提出物からは import しないこと。評価環境に存在しない)
+rl = [
+    # 実験設定管理 (multirun / config 合成)
+    "hydra-core>=1.3",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.uv]
+# 自作コードはパッケージ化せず PYTHONPATH=/workspace から import する
+package = false
+default-groups = ["dev", "rl"]
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.10'",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+# 配布whlはバージョン番号据え置きで中身が更新されることがある(v1.1.0 で実施済み)。
+# 差し替えた際は `uv sync --reinstall` で入れ直すこと
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+ASRCAISim1 = { path = "data/raw/simulator_dist/dist/linux/asrcaisim1-2.0.1-py3-none-any.whl" }
+BasicAgentUtility = { path = "data/raw/simulator_dist/dist/linux/basicagentutility-1.0.1-py3-none-any.whl" }
+BasicAirToAirCombatModels01 = { path = "data/raw/simulator_dist/dist/linux/basicairtoaircombatmodels01-1.0.1-py3-none-any.whl" }
+r8_contest_models = { path = "data/raw/simulator_dist/dist/linux/r8_contest_models-1.0.0-py3-none-any.whl" }
+Supervised = { path = "data/raw/simulator_dist/dist/linux/supervised-1.0.0-py3-none-any.whl" }
+MatchMaker = { path = "data/raw/simulator_dist/dist/linux/matchmaker-1.0.0-py3-none-any.whl" }
+rayUtility = { path = "data/raw/simulator_dist/dist/linux/rayutility-1.0.0-py3-none-any.whl" }
+HandyRLUtility = { path = "data/raw/simulator_dist/dist/linux/handyrlutility-1.0.0-py3-none-any.whl" }
+torch_truncnorm = { path = "data/raw/simulator_dist/dist/linux/torch_truncnorm-1.0.0-py3-none-any.whl" }
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
