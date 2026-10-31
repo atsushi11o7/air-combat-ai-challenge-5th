@@ -5,6 +5,7 @@
 
 - コンペページ(ユース部門): https://user.competition.signate.jp/ja/competition/detail/?competition=42024ceef5064aa6a7f463aac3f26fc2&task=5564d022dac44dd498c97aa82efab260&tab=task
 - ルールの概要: [docs/competition-overview.md](docs/competition-overview.md)
+- シミュレータの使い方: [docs/simulator.md](docs/simulator.md)
 - 開発ルール(エージェント向け): [AGENTS.md](AGENTS.md)
 
 ## セットアップ

@@ -12,7 +12,7 @@
 - 締切: 2026-12-18 23:59
 - 提出上限: 1日6件
 - 配布シミュレータ: `data/raw/simulator_dist/`(v1.1.0)
-- ルール・スコア・機体性能の概要は `docs/competition-overview.md`。数値や挙動の一次情報は同ファイル冒頭に挙げた配布物の資料を確認する。オープン部門とはルールが異なるので混同しない
+- ルール・スコア・機体性能の概要は `docs/competition-overview.md`、エージェントの実装方法(Agent API、observables / commands、座標系、射撃、センサの実測値)は `docs/simulator.md`。オープン部門とはルールが異なるので混同しない
 
 ## 評価環境の制約(提出物が満たすべき条件)
 
@@ -71,7 +71,7 @@
   - `data/raw/` … SIGNATE配布物そのまま(`simulator_dist/`, `tutorial/`, `sample_submit/`)。手を加えない
   - `data/interim/` … 途中の生成物(対戦ログ、リプレイ等)
   - `data/processed/` … 学習用に整形したデータセット
-- `docs/` … ローカル専用メモ(gitignore対象。例外的に `docs/competition-overview.md` のみコミット対象)
+- `docs/` … コンペに関する資料
 - `submission/` … 提出用エージェント(`__init__.py`, `args.json` 等)。学習済み重みや提出用zipはgitignore対象
 - `.devcontainer/` … 開発環境定義
 - `src/` … 学習・評価コードの置き場所(パッケージ化せず `PYTHONPATH=/workspace` から import する)
