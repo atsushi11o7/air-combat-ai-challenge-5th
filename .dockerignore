@@ -1,0 +1,11 @@
+# ビルドコンテキストから除外(Dockerfile で COPY するのは pyproject.toml / uv.lock / whl のみ)
+data/*
+!data/raw/
+data/raw/*
+!data/raw/simulator_dist/
+data/raw/simulator_dist/*
+!data/raw/simulator_dist/dist/
+data/raw/simulator_dist/dist/*
+!data/raw/simulator_dist/dist/linux/
+.git
+.env
