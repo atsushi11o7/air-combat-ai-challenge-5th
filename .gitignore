@@ -1,0 +1,18 @@
+data
+.env
+docs/*
+!docs/competition-overview.md
+tmp/
+.claude/skills/
+.claude/settings.local.json
+.agents/skills/
+
+# Python
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# 提出用zip
+*.zip
