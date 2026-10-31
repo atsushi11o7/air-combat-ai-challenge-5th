@@ -73,8 +73,10 @@ uv sync --reinstall
 
 ```bash
 cd data/raw/simulator_dist
-python validate.py --youth 1 --myagent-module-path Agents/MyAgent --num-validation 3 \
+python validate.py --youth 1 --myagent-module-path Agents/MyAgent --num-validation 1 \
   --result-dir ../../interim/results
 ```
 
 結果は `data/interim/results/0/validation_results.json` に保存される。オプションの詳細は `data/raw/simulator_dist/README.md` を参照。
+
+`--num-validation N` の N 試合はすべて同じ初期配置になる。配置を変えて試すときは、1試合ずつ実行を繰り返す。

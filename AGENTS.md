@@ -33,11 +33,12 @@
 
   ```bash
   cd data/raw/simulator_dist
-  python validate.py --youth 1 --myagent-module-path Agents/MyAgent --num-validation 3 \
+  python validate.py --youth 1 --myagent-module-path Agents/MyAgent --num-validation 1 \
     --result-dir ../../interim/results
   ```
 
   `data/raw/` を汚さないよう `--result-dir` は必ず `data/interim/` 配下を指定する(既定値 `./results` だと配布物の中に書き込まれる)。
+  `--num-validation N` の N 試合は同じ初期配置になるので、配置を変えて複数試合を見るときは `--num-validation 1` の実行を繰り返す(結果ディレクトリは実行ごとに分ける)。
   結果は `data/interim/results/{myagent-id}/validation_results.json`。動画は `--replay 1` で保存し、`xvfb-run python replay.py --youth --movie-dir ../../interim/results` で作成
 
 ## コードスタイル
