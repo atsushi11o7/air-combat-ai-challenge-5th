@@ -7,6 +7,7 @@
 - ルールの概要: [docs/competition-overview.md](docs/competition-overview.md)
 - シミュレータの構成と仕組み: [docs/simulator-architecture.md](docs/simulator-architecture.md)
 - エージェントの実装方法: [docs/agent-implementation.md](docs/agent-implementation.md)
+- HandyRL による強化学習: [docs/handyrl.md](docs/handyrl.md)
 - 開発ルール(エージェント向け): [AGENTS.md](AGENTS.md)
 
 ## セットアップ
