@@ -1,35 +1,13 @@
-# シミュレータ実装ガイド(ユース部門)
+# エージェント実装ガイド(ユース部門)
 
 配布シミュレータ(`ASRCAISim1` v1.1.0 配布版)でエージェントを実装するための要点をまとめたもの。
-ルール(何を競うか)は [competition-overview.md](competition-overview.md) を参照。
+ルール(何を競うか)は [competition-overview.md](competition-overview.md)、シミュレータの構成と仕組みは [simulator-architecture.md](simulator-architecture.md) を参照。
 
 配布物の資料とコードを読み、一部は実際にシミュレーションを動かして確認した(2026-10-31)。
 **配布資料の記述と実装が異なる箇所があり、その場合は実装と実測に基づいて書いている**(「配布資料と実装の差異」の節を参照)。
 
 大会公式 Discord(2026-11-01 時点。チャンネル本文と、`10_運営への質問・意見` のスレッド内の返信)の情報も反映した。
 運営の発表・回答と参加者の報告・推定は区別して書いている。
-
-## 配布物の地図
-
-`data/raw/simulator_dist/` 以下の主なもの。
-
-| パス | 内容 |
-|---|---|
-| `validate.py` | ローカル対戦の入口。`src/validator.py` → `src/fight.py` を呼ぶ |
-| `src/fight.py` | 評価用の対戦ロジック本体(エージェント読み込み、初期配置、タイムアウト、スコア計算) |
-| `common/R8_contest_youth_*.json` | ユース部門の対戦設定(機体構成、陣営、Ruler の指定) |
-| `Agents/BenchMark/` | ベンチマーク(初期行動判断モデル)。`Agents/MyAgent/` は同じもののコピー |
-| `make_agent.ipynb` | Agent クラスの網羅的な書き方(中央集権方式の例、各メソッドの説明) |
-| `docs/html/core/index.html` | Doxygen の説明資料。原文は `simulator/doc/src/` の `.dox` |
-| `simulator/user_plugins/r8_contest_models/` | ユース部門の機体モデル(`PlanarFighter` 等)の C++ ソース |
-| `simulator/sample/modules/r8_contest_sample/` | 強化学習 Agent サンプル `R8ContestAgentSample01`(C++)/ `R8ContestPyAgentSample01`(Python) |
-| `simulator/sample/scripts/R8Contest/HandyRLSample/` | HandyRL による学習サンプル。ユース部門用は `R8_contest_youth_sample_{S,M}.yaml` |
-| `simulator/sample/scripts/R8Contest/MinimumEvaluation/` | 学習済みサンプルを提出形式にしたもの(`HandyRLSample01S/M`, `RuleBased`) |
-| `data/raw/tutorial/SimpleAgent/` | 学習なしの最小エージェント。**最初に読むならこれ**(コメントが丁寧) |
-| `data/raw/tutorial/RLAgent/` | 強化学習用エージェント一式 |
-
-モデルの既定設定(機体性能、センサ、Ruler)はインストール済みパッケージ側にある:
-`/opt/venv/lib/python3.10/site-packages/r8_contest_models/config/factory/{asset,agent,ruler}.json`
 
 ## 対戦の流れ
 

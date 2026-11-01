@@ -2,7 +2,8 @@ data
 .env
 docs/*
 !docs/competition-overview.md
-!docs/simulator.md
+!docs/simulator-architecture.md
+!docs/agent-implementation.md
 tmp/
 .claude/skills/
 .claude/settings.local.json
