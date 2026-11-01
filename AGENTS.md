@@ -70,7 +70,7 @@
 
 ## ディレクトリ方針
 
-- `data/` … データ一式(全体がgitignore対象)。Cookiecutter Data Science の `data/` 構成に倣う
+- `data/` … データ一式(`data/README.md` 以外はgitignore対象)。Cookiecutter Data Science の `data/` 構成に倣う
   - `data/raw/` … SIGNATE配布物そのまま(`simulator_dist/`, `tutorial/`, `sample_submit/`)。手を加えない
   - `data/interim/` … 途中の生成物(対戦ログ、リプレイ等)
   - `data/processed/` … 学習用に整形したデータセット

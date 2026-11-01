@@ -1,4 +1,5 @@
-data
+data/*
+!data/README.md
 .env
 docs/*
 !docs/competition-overview.md
