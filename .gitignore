@@ -17,6 +17,7 @@ __pycache__/
 .ruff_cache/
 .pytest_cache/
 .ipynb_checkpoints/
+*.egg-info/
 
 # 提出用zip
 *.zip
