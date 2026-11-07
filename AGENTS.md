@@ -11,7 +11,7 @@
   - `task_key`(ユース部門): `5564d022dac44dd498c97aa82efab260`。SIGNATE CLI の提出先はこれ(`signate submit --task_key ...`)。オープン部門のタスクに提出しない
 - 締切: 2026-12-18 23:59
 - 提出上限: 1日6件
-- 配布シミュレータ: `data/raw/simulator_dist/`(v1.1.0)
+- 配布シミュレータ: `data/raw/simulator_dist/`(v1.2.0)
 - ルール・スコア・機体性能の概要は `docs/competition-overview.md`、シミュレータの構成と仕組み(パッケージ、プラグイン、Gym 環境としての入出力)は `docs/simulator-architecture.md`、エージェントの実装方法(Agent API、observables / commands、座標系、射撃、センサの実測値)は `docs/agent-implementation.md`、HandyRL による強化学習の仕組みは `docs/handyrl.md`。オープン部門とはルールが異なるので混同しない
 
 ## 評価環境の制約(提出物が満たすべき条件)
@@ -21,7 +21,7 @@
 - 評価環境は配布物の `docker compose up` で構築される環境と同じ(`torch==2.7.0`, `pandas`, `scikit-learn`, `lightgbm` 等。`data/raw/simulator_dist/README.md` 参照)。そこにないものは提出物に同梱する(純 Python のライブラリの同梱は可)。`rl` グループ(`hydra-core` 等)は提出物から import しない
 - 提出物は `__init__.py`(`getUserAgentClass` / `getUserAgentModelConfig` / `isUserAgentSingleAsset` / `getUserPolicy`)と `args.json`、学習済みモデル等を含むディレクトリの zip。上限は zip(圧縮後)で1GB
 - 投稿時の検証(BenchMark との3戦)は合計約2.5時間(9000秒)以内に終わる必要がある。超えると検証失敗
-- **判断に使ってよいのは自機・味方機の観測データと、時刻・ルールなどの公開情報だけ**。`self.manager.getAssets()` 等でシミュレータ内部のオブジェクトを参照すること、IRST 航跡の並び順で目標を識別・照合することは禁止(運営の暫定ルール 2026-10-27、違反は失格の可能性あり。`docs/agent-implementation.md` の「運営の暫定ルール」)
+- **判断に使ってよいのは自機・味方機の観測データと、時刻・ルールなどの公開情報だけ**。`self.manager.getAssets()` 等でシミュレータ内部のオブジェクトを参照すること、IRST 航跡の並び順で目標を識別・照合することは禁止(運営の暫定ルール 2026-10-27、違反は失格の可能性あり)。詳細は `docs/agent-implementation.md` の「観測情報の利用に関するルール」
 
 ## セットアップ・コマンド
 
