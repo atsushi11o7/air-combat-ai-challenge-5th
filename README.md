@@ -31,7 +31,7 @@ data/raw/
 1. `.env.example` をコピーして `.env` を作り、値を設定する
 2. VS Code で「Dev Containers: Reopen in Container」を実行する
 
-コンテナのビルド時に `uv sync` で依存がインストールされる。シミュレータ(`libCore.so`)が libpython3.10 にリンクされているため、Python は OS 標準の 3.10 を使う。
+コンテナのビルド時に `uv sync` で依存がインストールされ、コンテナ作成後(`postCreateCommand`)に自作パッケージ `src/acac/` が編集可能な形でインストールされる。シミュレータ(`libCore.so`)が libpython3.10 にリンクされているため、Python は OS 標準の 3.10 を使う。
 
 動作確認:
 

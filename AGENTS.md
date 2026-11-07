@@ -75,9 +75,9 @@
   - `data/interim/` … 途中の生成物(対戦ログ、リプレイ等)
   - `data/processed/` … 学習用に整形したデータセット
 - `docs/` … コンペに関する資料
-- `submission/` … 提出用エージェント(`__init__.py`, `args.json` 等)。学習済み重みや提出用zipはgitignore対象
+- `submission/` … 提出物の入口と設定(`__init__.py`, `args.json` 等)。実装は `src/acac/` に置き、提出時に組み立てる。学習済み重みや提出用zipはgitignore対象
 - `.devcontainer/` … 開発環境定義
-- `src/` … 学習・評価コードの置き場所(パッケージ化せず `PYTHONPATH=/workspace` から import する)
+- `src/acac/` … 実装一式(エージェント、学習・評価コード)。src レイアウトのパッケージとして編集可能な形でインストールされ、`import acac` で使う。提出物に同梱するため、パッケージ内は相対 import で書く
 
 ## 秘密情報の扱い
 
