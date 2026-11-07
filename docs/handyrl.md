@@ -3,7 +3,7 @@
 配布物に同梱されている、HandyRL を使った強化学習サンプルの仕組みをまとめたもの。
 シミュレータ全体の構成は [simulator-architecture.md](simulator-architecture.md)、エージェントの書き方は [agent-implementation.md](agent-implementation.md) を参照。
 
-配布物のコードと説明資料(「HandyRL(の改変版)を用いた強化学習サンプル」、`simulator/doc/src/tutorial/r8_contest_handyrl_sample.dox`)を読んでまとめた。対象は v1.1.0 配布版、情報の基準日は2026年10月31日。
+配布物のコードと説明資料(「HandyRL(の改変版)を用いた強化学習サンプル」、`simulator/doc/src/tutorial/r8_contest_handyrl_sample.dox`)を読んでまとめた。対象は v1.1.0 配布版(v1.2.0 でサンプルは変更されていない)、情報の基準日は2026年11月7日。
 **学習は実際には回していない。**
 
 ## 位置づけ
@@ -131,3 +131,7 @@ flowchart LR
 - Ray は `2.46.0` が入っている。新しい Ray では `main.py` の `from ray._private.ray_constants import NODE_DEFAULT_IP` が失敗する(Discord で参加者が報告、運営が 2.46.0 で動作確認済みと回答)
 - サンプルには不具合の報告がある(Discord)。運営は「評価サーバーに影響しないサンプルのため修正は保留」としているものがある
   - 観測の残り時間が、既定の設定では最初の1200秒間ずっと上限値に張り付く(`R8ContestAgentSample01.cpp` の `remaining_time_clipping`)
+- **行動の選び方と、学習用に記録する確率がずれている**(参加者の報告 11/4。コードでも確認)。
+  `handyrl/generation.py` は、ε-greedy 探索や決定的な行動選択(`deterministic`)を反映して `dist.sample()` で行動を選ぶが、`selected_prob` にはそれを反映しないモデルの方策の対数確率(`dist.log_prob(action_)`)を記録している。
+  学習時の重要度比はこの値を元に計算するため、モデルがほとんど選ばない行動を探索で選んだときに補正が正しく働かない。
+  報告者は、長時間学習すると特定のロジットが増え続けて学習が崩れ、実際の行動選択に対応する確率を記録するよう直すと安定したとしている。HandyRL のサンプルで長時間学習する場合は修正が必要
