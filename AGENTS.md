@@ -21,7 +21,7 @@
 - 評価環境は配布物の `docker compose up` で構築される環境と同じ(`torch==2.7.0`, `pandas`, `scikit-learn`, `lightgbm` 等。`data/raw/simulator_dist/README.md` 参照)。そこにないものは提出物に同梱する(純 Python のライブラリの同梱は可)。`rl` グループ(`hydra-core` 等)は提出物から import しない
 - 提出物は `__init__.py`(`getUserAgentClass` / `getUserAgentModelConfig` / `isUserAgentSingleAsset` / `getUserPolicy`)と `args.json`、学習済みモデル等を含むディレクトリの zip。上限は zip(圧縮後)で1GB
 - 投稿時の検証(BenchMark との3戦)は合計約2.5時間(9000秒)以内に終わる必要がある。超えると検証失敗
-- **判断に使ってよいのは自機・味方機の観測データと、時刻・ルールなどの公開情報だけ**。`self.manager.getAssets()` 等でシミュレータ内部のオブジェクトを参照すること、IRST 航跡の並び順で目標を識別・照合することは禁止(運営の暫定ルール 2026-10-27、違反は失格の可能性あり)。詳細は `docs/agent-implementation.md` の「観測情報の利用に関するルール」
+- **判断に使ってよいのは自機・味方機の観測データと、時刻・ルールなどの公開情報だけ**。`self.manager.getAssets()` 等でシミュレータ内部のオブジェクトを参照すること、IRST 航跡の並び順で目標を識別・照合することは禁止(運営の暫定ルール 2026-10-27、違反は失格の可能性あり)。学習時に Agent の外側(報酬、教師ラベル、学習時だけの Critic)で内部の情報を使うのは可(運営回答 2026-11-04)。詳細は `docs/agent-implementation.md` の「観測情報の利用に関するルール」
 
 ## セットアップ・コマンド
 
