@@ -3,7 +3,7 @@
 配布物に同梱されている、HandyRL を使った強化学習サンプルの仕組みをまとめたもの。
 シミュレータ全体の構成は [simulator-architecture.md](simulator-architecture.md)、エージェントの書き方は [agent-implementation.md](agent-implementation.md) を参照。
 
-配布物のコードと説明資料(「HandyRL(の改変版)を用いた強化学習サンプル」、`simulator/doc/src/tutorial/r8_contest_handyrl_sample.dox`)を読んでまとめた。対象は v1.1.0 配布版(v1.2.0 でサンプルは変更されていない)、情報の基準日は2026年11月7日。
+配布物のコードと説明資料(「HandyRL(の改変版)を用いた強化学習サンプル」、`simulator/doc/src/tutorial/r8_contest_handyrl_sample.dox`)を読んでまとめた。対象は v1.1.0 配布版(v1.2.0 でサンプルは変更されていない)、情報の基準日は2026年11月21日。
 **学習は実際には回していない。**
 
 ## 位置づけ
