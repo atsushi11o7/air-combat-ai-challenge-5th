@@ -5,9 +5,9 @@ from pathlib import Path
 
 
 def getUserAgentClass(args=None):
-    from .acac.agents.rule_based.agent import RuleBasedAgent
+    from .acac.agents.formation_agent import FormationAgent
 
-    return RuleBasedAgent
+    return FormationAgent
 
 
 def getUserAgentModelConfig(args=None):
@@ -20,6 +20,6 @@ def isUserAgentSingleAsset(args=None):
 
 
 def getUserPolicy(args=None):
-    from .acac.agents.rule_based.policy import RuleBasedPolicy
+    from .acac.agents.policies.rule_based import RuleBasedPolicy
 
     return RuleBasedPolicy()

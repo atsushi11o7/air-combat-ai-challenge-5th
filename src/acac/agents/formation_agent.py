@@ -12,7 +12,7 @@ OWN_FEATURES = 5
 ACTION_FEATURES = 2
 
 
-class RuleBasedAgent(Agent):
+class FormationAgent(Agent):
     def initialize(self):
         super().initialize()
         self.dstHeadings = np.zeros(NUM_FIGHTERS, dtype=np.float64)
