@@ -7,6 +7,7 @@ docs/*
 !docs/agent-implementation.md
 !docs/handyrl.md
 !docs/submission.md
+!docs/rl-design.md
 tmp/
 .claude/skills/
 .claude/settings.local.json
