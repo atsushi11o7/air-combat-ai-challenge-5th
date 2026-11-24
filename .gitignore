@@ -6,6 +6,7 @@ docs/*
 !docs/simulator-architecture.md
 !docs/agent-implementation.md
 !docs/handyrl.md
+!docs/submission.md
 tmp/
 .claude/skills/
 .claude/settings.local.json
