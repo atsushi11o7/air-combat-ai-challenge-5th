@@ -29,6 +29,8 @@ OWN_COLUMNS = (
 )
 # observation["enemy"] の列
 ENEMY_COLUMNS = ("valid", "x", "y", "speed", "heading", "escort")
+# observation["escort"] の列。護衛対象機と推定した航跡を最後に見た位置と、その経過秒
+ESCORT_COLUMNS = ("known", "x", "y", "age")
 # observation["rNorm"] の、自機が死んでいるか航跡がない組の値
 NO_RANGE = 99.0
 
@@ -60,6 +62,7 @@ class FormationAgent(Agent):
         self.tracks = []
         # 航跡の truth(機体ごとの UUID)のうち、護衛対象機と推定したもの
         self.escortTruths = set()
+        self.lastEscort = None  # (x [km], y [km], 経過時間 [s])
 
     def validate(self):
         ruler = self.manager.getRuler()().observables()
@@ -73,6 +76,9 @@ class FormationAgent(Agent):
                 ),
                 "enemy": spaces.Box(
                     -np.inf, np.inf, shape=(MAX_TRACKS, len(ENEMY_COLUMNS)), dtype=np.float32
+                ),
+                "escort": spaces.Box(
+                    -np.inf, np.inf, shape=(len(ESCORT_COLUMNS),), dtype=np.float32
                 ),
                 "rNorm": spaces.Box(
                     -np.inf, np.inf, shape=(NUM_FIGHTERS, MAX_TRACKS), dtype=np.float32
@@ -97,6 +103,7 @@ class FormationAgent(Agent):
         return {
             "own": self._ownObs(parents, motions),
             "enemy": self._enemyObs(),
+            "escort": self._escortObs(),
             "rNorm": self._rNormObs(parents, motions),
         }
 
@@ -213,6 +220,18 @@ class FormationAgent(Agent):
             }
             obs[index] = [row[c] for c in ENEMY_COLUMNS]
         return obs
+
+    def _escortObs(self):
+        now = self.manager.getElapsedTime()
+        for track in self.tracks:
+            if str(track.truth) in self.escortTruths:
+                pos = self._teamPos(track.pos())
+                self.lastEscort = (pos[0], pos[1], now)
+                break
+        if self.lastEscort is None:
+            return np.zeros(len(ESCORT_COLUMNS), dtype=np.float32)
+        x, y, seen = self.lastEscort
+        return np.array([1.0, x, y, now - seen], dtype=np.float32)
 
     def _rNormObs(self, parents, motions):
         obs = np.full((NUM_FIGHTERS, MAX_TRACKS), NO_RANGE, dtype=np.float32)
