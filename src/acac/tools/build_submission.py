@@ -6,6 +6,8 @@
 import argparse
 import ast
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -61,6 +63,58 @@ def find_absolute_acac_imports(output_dir: Path) -> list[str]:
     return found
 
 
+def find_unresolved_relative_imports(output_dir: Path) -> list[str]:
+    """提出物の外や、同梱していないモジュールを指す相対 import を探す。
+
+    同梱する側から training/ などを相対 import すると、開発環境では動くが提出物では失敗する。
+    """
+    found = []
+    for path in output_dir.rglob("*.py"):
+        package = list(path.relative_to(output_dir).parent.parts)
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.ImportFrom) or node.level == 0:
+                continue
+            location = f"{path.relative_to(output_dir)}:{node.lineno}"
+            if node.level - 1 > len(package):
+                found.append(f"{location} (提出物の外)")
+                continue
+            base = package[: len(package) - (node.level - 1)]
+            target = output_dir.joinpath(*base, *(node.module.split(".") if node.module else []))
+            if not (target.with_suffix(".py").is_file() or (target / "__init__.py").is_file()):
+                found.append(f"{location} ({'.'.join([*base, node.module or ''])} がない)")
+    return found
+
+
+# インストール済みの acac を import できなくして、提出物を読み込み4つの関数を呼ぶ
+SMOKE_TEST = """
+import importlib, sys
+class BlockAcac:
+    def find_spec(self, name, path=None, target=None):
+        if name == "acac" or name.startswith("acac."):
+            raise ImportError("installed acac is blocked")
+sys.meta_path.insert(0, BlockAcac())
+sys.path.insert(0, sys.argv[1])
+module = importlib.import_module(sys.argv[2])
+args = {"userModelID": "0"}
+module.getUserAgentClass(args)
+module.getUserAgentModelConfig(args)
+module.isUserAgentSingleAsset(args)
+from ASRCAISim1.policy import StandalonePolicy
+assert isinstance(module.getUserPolicy(args), StandalonePolicy)
+"""
+
+
+def run_smoke_test(output_dir: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", SMOKE_TEST, str(output_dir.parent), output_dir.name],
+        cwd=output_dir.parent,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"提出物を読み込めません:\n{result.stderr}")
+
+
 def build(name: str) -> Path:
     source_dir = REPO_ROOT / "submission" / name
     if not source_dir.is_dir():
@@ -76,6 +130,10 @@ def build(name: str) -> Path:
     absolute_imports = find_absolute_acac_imports(output_dir)
     if absolute_imports:
         raise ValueError(f"acac を絶対 import しています: {absolute_imports}")
+    unresolved = find_unresolved_relative_imports(output_dir)
+    if unresolved:
+        raise ValueError(f"解決できない相対 import があります: {unresolved}")
+    run_smoke_test(output_dir)
 
     zip_path = Path(shutil.make_archive(str(output_dir), "zip", output_dir))
     if zip_path.stat().st_size > MAX_ZIP_BYTES:

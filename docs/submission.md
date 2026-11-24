@@ -101,6 +101,8 @@ python data/raw/simulator_dist/validate.py --youth 1 \
 - 次を検査し、満たさなければ失敗する
   - `__init__.py` と `args.json` があり、`__init__.py` に4つの関数が定義されている
   - 同梱したコードに `import acac` / `from acac ...` の絶対 import がない
+  - 相対 import が、提出物の外や同梱していないモジュール(`training/` など)を指していない
+  - スモークテスト: 別プロセスで、インストール済みの `acac` を import できなくしたうえで提出物を import し、4つの関数を呼べる(`getUserPolicy` が `StandalonePolicy` を返す)
   - zip が1GB以下
 
 ### 注意点
