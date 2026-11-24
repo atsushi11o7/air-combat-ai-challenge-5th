@@ -20,6 +20,6 @@ def isUserAgentSingleAsset(args=None):
 
 
 def getUserPolicy(args=None):
-    from .acac.agents.policies.rule_based import RuleBasedPolicy
+    from .acac.policies.rule_based import RuleBasedPolicy
 
     return RuleBasedPolicy()

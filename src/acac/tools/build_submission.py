@@ -13,7 +13,7 @@ PACKAGE_DIR = REPO_ROOT / "src" / "acac"
 OUTPUT_ROOT = REPO_ROOT / "data" / "interim" / "submissions"
 
 # 学習用コードなどを提出物に入れないよう、同梱するものを列挙する
-BUNDLED_PATHS = ["__init__.py", "agents"]
+BUNDLED_PATHS = ["__init__.py", "agents", "policies"]
 REQUIRED_FUNCTIONS = {
     "getUserAgentClass",
     "getUserAgentModelConfig",

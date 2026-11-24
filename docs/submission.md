@@ -97,7 +97,7 @@ python data/raw/simulator_dist/validate.py --youth 1 \
 
 ### 組み立てスクリプトがすること
 
-- `src/acac/` のうち、`BUNDLED_PATHS`(`__init__.py` と `agents/`)だけを同梱する。学習用のコードを提出物に入れないため
+- `src/acac/` のうち、`BUNDLED_PATHS`(`__init__.py`、`agents/`、`policies/`)だけを同梱する。学習用のコードを提出物に入れないため
 - 次を検査し、満たさなければ失敗する
   - `__init__.py` と `args.json` があり、`__init__.py` に4つの関数が定義されている
   - 同梱したコードに `import acac` / `from acac ...` の絶対 import がない

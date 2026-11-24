@@ -5,7 +5,7 @@ from math import atan2, cos, degrees, radians, sin
 import numpy as np
 from ASRCAISim1.policy import StandalonePolicy
 
-from ..formation_agent import ACTION_COLUMNS, ENEMY_COLUMNS, ESCORT_COLUMNS, OWN_COLUMNS
+from ..agents.formation_agent import ACTION_COLUMNS, ENEMY_COLUMNS, ESCORT_COLUMNS, OWN_COLUMNS
 
 CRUISE_SPEED = 280.0
 # dstV は機体性能の上限でクリップされるので、最大速度で逃げたいときは大きめの値を渡す
