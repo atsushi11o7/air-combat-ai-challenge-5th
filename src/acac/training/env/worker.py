@@ -1,0 +1,228 @@
+"""シミュレータを動かすワーカー。torch を読み込まない。
+
+1つの Worker が1つの環境を持ち、対戦カードを受け取って1試合ずつ進める。
+Policy を学習側で動かす陣営(remote)の観測だけを返し、それ以外の陣営はワーカーの中の Policy で動かす。
+remote の陣営に観測がない間(全機が落ちた後など)は、ワーカーの中で試合を進める。
+"""
+
+import copy
+import os
+import traceback
+from dataclasses import dataclass
+from typing import Any
+
+from ..paths import COMMON_DIR
+from .players import PLAYERS
+from .score import TEAMS, episode_scores
+
+
+def _import_simulator():
+    # core plugin の自動読み込みを止める。止めないと MatchMaker プラグインから ray と torch が入り、約700MB 増える
+    os.environ.setdefault("ASRCAISim1_disable_automatic_import_of_core_plugins", "1")
+    import ASRCAISim1  # noqa: F401
+    import BasicAgentUtility  # noqa: F401
+    import BasicAirToAirCombatModels01  # noqa: F401
+    import r8_contest_models  # noqa: F401
+
+
+def _is_escort(fighter) -> bool:
+    # 護衛対象機も Fighter で、名前は "Red/RedE"(戦闘機は "Red/RedF1" など)
+    return fighter.getFullName().endswith("E")
+
+
+def team_of(agent_name: str) -> str:
+    """Agent の fullName("Red_rulebased:Agent_rulebased:Policy_rulebased" など)から陣営を取り出す。"""
+    return agent_name.split("_", 1)[0]
+
+
+@dataclass
+class StepOutput:
+    # remote の陣営の Agent ごとの観測
+    obs: dict[str, Any]
+    # remote の陣営の Agent ごとの終了。終了した Agent は次の obs に含まれない
+    agent_done: dict[str, bool]
+    done: bool
+    # reset の直後だけ入る。Agent ごとの (observation_space, action_space)
+    spaces: dict[str, tuple[Any, Any]] | None = None
+    # 試合の終了時だけ入る
+    result: dict[str, Any] | None = None
+
+
+class Worker:
+    def __init__(self):
+        _import_simulator()
+        from ASRCAISim1.common import addPythonClass
+        from ASRCAISim1.core import Factory
+        from ASRCAISim1.GymManager import GymManager
+
+        for player in PLAYERS.values():
+            model = "Agent_" + player.model_id
+            addPythonClass("Agent", model, player.agent_class())
+            Factory.addDefaultModel(
+                "Agent", model, {"class": model, "config": player.model_config()}
+            )
+        configs = [
+            str(COMMON_DIR / "R8_contest_youth_mission_config.json"),
+            str(COMMON_DIR / "R8_contest_youth_asset_placeholder.json"),
+            {
+                "Manager": {
+                    "Rewards": [],
+                    "seed": 0,
+                    "ViewerType": "None",
+                    "Loggers": {},
+                    "AgentConfigDispatcher": {},
+                }
+            },
+        ]
+        self.env = GymManager({"config": configs, "worker_index": 0, "vector_index": 0})
+        self.card: dict[str, Any] | None = None
+        self.remote: set[str] = set()
+        self.policies: dict[str, Any] = {}
+
+    def _apply_card(self, card):
+        """src/fight.py の managerConfigReplacer / factoryConfigReplacer と同じ置き換え。"""
+        from ASRCAISim1.core import nljson
+
+        manager = self.env.manager
+        manager_config = copy.deepcopy(manager.getManagerConfig()())
+        for team, info in card["teams"].items():
+            manager_config["AgentConfigDispatcher"][team + "Agents"] = info["Agent"]
+            elements = manager_config["AssetConfigDispatcher"][team + "InitialState"]["elements"]
+            for element, state in zip(elements, info["InitialState"], strict=True):
+                element["value"]["instanceConfig"] = state
+        factory_config = nljson(manager.getFactoryModelConfig(True)())
+        if "Factory" in card.get("common", {}):
+            factory_config.merge_patch(card["common"]["Factory"])
+        self.env.requestReconfigure(manager_config, factory_config)
+
+    def reset(self, card: dict[str, Any], remote: list[str]) -> StepOutput:
+        """remote は Policy を学習側で動かす陣営の一覧。"""
+        self.card, self.remote = card, set(remote)
+        self._apply_card(card)
+        self.policies = {}
+        for team, name in card["players"].items():
+            player = PLAYERS[name]
+            if team not in self.remote and player.policy is not None:
+                self.policies[team] = player.policy()
+        self.obs, _ = self.env.reset(seed=card["seed"])
+        for policy in self.policies.values():
+            policy.reset()
+        self.spaces = {
+            k: (self.env.observation_space[k], self.env.action_space[k]) for k in self.obs
+        }
+        self.rewards = {k: 0.0 for k in self.obs}
+        self.dones = {k: False for k in self.obs}
+        self.infos = {k: None for k in self.obs}
+        self.steps = 0
+        self._begin_scoring()
+        output = self._advance(None)
+        output.spaces = {k: v for k, v in self.spaces.items() if team_of(k) in self.remote}
+        return output
+
+    def step(self, actions: dict[str, Any]) -> StepOutput:
+        return self._advance(actions)
+
+    def _advance(self, remote_actions: dict[str, Any] | None) -> StepOutput:
+        """remote の陣営の行動で1ステップ進め、次に remote の観測が来るか試合が終わるまで進める。
+
+        remote_actions が None のときは、remote の観測があればすぐ返す(reset の直後)。
+        """
+        while True:
+            remote_obs = {k: o for k, o in self.obs.items() if team_of(k) in self.remote}
+            if remote_obs and remote_actions is None:
+                return StepOutput(
+                    obs=remote_obs, agent_done={k: self.dones[k] for k in remote_obs}, done=False
+                )
+            actions = {}
+            if remote_obs:
+                missing = set(remote_obs) - set(remote_actions)
+                if missing:
+                    raise KeyError(f"remote の行動がない: {sorted(missing)}")
+                actions.update({k: remote_actions[k] for k in remote_obs})
+            remote_actions = None
+            for k, o in self.obs.items():
+                policy = self.policies.get(team_of(k))
+                if policy is not None:
+                    o_space, a_space = self.spaces[k]
+                    actions[k] = policy.step(
+                        o, self.rewards[k], self.dones[k], self.infos[k], k, o_space, a_space
+                    )
+            self.obs, self.rewards, terminated, truncated, self.infos = self.env.step(actions)
+            self.steps += 1
+            self.dones = {k: terminated.get(k, False) or truncated.get(k, False) for k in self.obs}
+            if terminated.get("__all__") or truncated.get("__all__"):
+                remote_obs = {k: o for k, o in self.obs.items() if team_of(k) in self.remote}
+                return StepOutput(
+                    obs=remote_obs,
+                    agent_done={k: True for k in remote_obs},
+                    done=True,
+                    result=self._result(),
+                )
+
+    def _fighters(self, team):
+        from ASRCAISim1.core import Fighter
+
+        return [
+            w()
+            for w in self.env.manager.getAssets(
+                lambda a: a.getTeam() == team and isinstance(a, Fighter)
+            )
+        ]
+
+    def _begin_scoring(self):
+        # 戦闘機も護衛対象機も Fighter クラス。得点の命中率には両方の弾を数える(fight.py と同じ)
+        self.initial_missiles = {t: sum(f.numMsls for f in self._fighters(t)) for t in TEAMS}
+        self.hits = {t: 0 for t in TEAMS}
+        from ASRCAISim1.core import Entity
+
+        def on_hit(args):
+            self.hits[Entity.from_json(args["wpn"]).getTeam()] += 1
+
+        # イベントハンドラは SimulationManagerAccessorForCallback からしか追加できないので Ruler 経由で追加する
+        self.env.manager.getRuler()().manager.addEventHandler("Hit", on_hit)
+
+    def _result(self) -> dict[str, Any]:
+        ruler = self.env.manager.getRuler()()
+        remaining = {t: sum(f.remMsls for f in self._fighters(t)) for t in TEAMS}
+        launched = {t: self.initial_missiles[t] - remaining[t] for t in TEAMS}
+        winner = ruler.winner if ruler.winner in TEAMS else "Draw"
+        end_reason = ruler.endReason.name
+        elapsed = self.env.manager.getElapsedTime()
+        return {
+            "players": dict(self.card["players"]),
+            "winner": winner,
+            "end_reason": end_reason,
+            "elapsed": elapsed,
+            "steps": self.steps,
+            "scores": episode_scores(winner, end_reason, self.hits, launched, elapsed),
+            "hits": dict(self.hits),
+            "launched": launched,
+            "alive": {
+                t: sum(f.isAlive() for f in self._fighters(t) if not _is_escort(f)) for t in TEAMS
+            },
+            "escort_alive": {
+                t: any(f.isAlive() for f in self._fighters(t) if _is_escort(f)) for t in TEAMS
+            },
+        }
+
+
+def run_worker(conn):
+    """子プロセスの入口。("reset", card, remote) / ("step", actions) / ("close",) を受け、結果を返す。"""
+    worker = Worker()
+    conn.send(("ready", None))
+    while True:
+        message = conn.recv()
+        try:
+            if message[0] == "reset":
+                conn.send(("ok", worker.reset(message[1], message[2])))
+            elif message[0] == "step":
+                conn.send(("ok", worker.step(message[1])))
+            elif message[0] == "close":
+                break
+            else:
+                raise ValueError(f"不明なメッセージ: {message[0]}")
+        except Exception:
+            # 例外の後は環境の状態が信用できないので、送ってから終了し、作り直してもらう
+            conn.send(("error", traceback.format_exc()))
+            break
+    conn.close()
