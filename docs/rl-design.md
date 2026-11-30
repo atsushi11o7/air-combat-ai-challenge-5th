@@ -36,7 +36,8 @@ src/acac/
 ├── models/                 ← 同梱: ネットワーク。テンソルだけを扱う
 │   └── network.py
 ├── training/               ← 同梱しない
-│   ├── env/                   matchmaking.py, worker.py, vec_env.py
+│   ├── paths.py               配布物や data/interim/ のパス
+│   ├── env/                   players.py, matchmaking.py, score.py, worker.py, vec_env.py
 │   ├── privileged.py          Critic と報酬に使う内部の情報
 │   ├── rewards.py
 │   ├── league.py              対戦相手の管理(PPO・評価・BC の教師データ作りで共有)
@@ -88,6 +89,20 @@ import BasicAgentUtility, BasicAirToAirCombatModels01, r8_contest_models
 - 抽選結果(対戦カード。JSON にできる dict)をワーカーに渡し、ワーカーは `requestReconfigure` で環境に設定する(`src/fight.py` の `managerConfigReplacer` / `factoryConfigReplacer` と同じ処理)
 - `Fight` は対戦カードを最初に1回しか作らない(`validate.py` の N 試合が同じ配置になる理由)。学習では試合ごとに `makeNextMatch` を呼ぶ
 
+### 構成
+
+| ファイル | 役割 |
+|---|---|
+| `env/players.py` | 対戦に出せる player(Agent クラス、modelConfig、S/M 方式、Policy)の一覧。ルールベース、BenchMark の `Fixed` / `Random` |
+| `env/matchmaking.py` | 対戦カードを作る。配置は配布物のマッチメーカーで抽選し、Agent の割り当ては `src/fight.py` と同じ形で作る |
+| `env/score.py` | 試合の得点(`src/fight.py` と同じ式) |
+| `env/worker.py` | 1つの環境で試合を進める。Policy を学習側で動かす陣営(remote)の観測だけを返し、それ以外の陣営はワーカーの中の Policy で動かす |
+| `env/vec_env.py` | ワーカーを子プロセス(`spawn`)で動かす。結果は届いたワーカーから順に受け取る |
+
+- remote の陣営に観測がない間(全機が落ちた後など)は、ワーカーの中で試合を進める。remote がない試合(評価)は、reset だけで1試合が終わる
+- 落ちたワーカーは作り直し、その試合を失敗として返す。呼び出し側は試合を捨てるか、同じカードでやり直す
+- 評価は `python -m acac.evaluation.arena <player> <相手> -n 試合数 -w 並列数`。結果は `data/interim/arena/` に保存する
+
 ### 速度
 
 `tracemalloc` なしで、ルールベース同士の試合を並列に回した実測値(1試合 = 1800秒分、判断周期1秒、torch・ray を読み込む構成で測定)。
@@ -103,11 +118,11 @@ import BasicAgentUtility, BasicAirToAirCombatModels01, r8_contest_models
 - BenchMark が相手のときは、1試合あたり約3割遅い
 - 12並列で1日あたり約3,500万秒分。判断周期を延ばしても、シミュレーションの時間は変わらない(tick が1秒のため)
 - 並列数を増やしたときの伸びが鈍い原因は未確認
-- 並列実行中にワーカーが1つだけ原因不明で落ちたことがある(再現せず)。vec_env は、落ちたワーカーを作り直して続ける
+- 並列実行中にワーカーが1つだけ原因不明で落ちたことがある(再現せず)
 
 ### 得点
 
-試合の得点は Ruler の observables に含まれない。`src/fight.py` は撃墜のコールバックと残弾から自前で計算している。学習用の環境でも、報酬と評価用に同じ式で計算する。
+試合の得点は Ruler の observables に含まれない。`src/fight.py` は命中のイベントと残弾から自前で計算している。学習用の環境でも同じ式で計算する(`env/score.py`)。命中のイベントハンドラは reset のたびに登録し直す(reset で消えるので重複しない。実測)。
 
 ## 観測
 
