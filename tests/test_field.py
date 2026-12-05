@@ -1,6 +1,6 @@
 import pytest
 
-from acac.policies.rule_based import keep_in_field
+from acac.agents.field import keep_in_field
 
 
 @pytest.mark.parametrize(
