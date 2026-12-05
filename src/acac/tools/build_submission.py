@@ -1,6 +1,6 @@
 """submission/<name>/ と acac の推論コードを、提出できるディレクトリと zip に組み立てる。
 
-使い方: python -m acac.tools.build_submission rule_based
+使い方: python -m acac.tools.build_submission <name>
 """
 
 import argparse

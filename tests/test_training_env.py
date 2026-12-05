@@ -33,32 +33,29 @@ def test_match_maker_is_reproducible_and_keeps_global_random_state():
     np.random.seed(123)
     expected = np.random.rand()
     np.random.seed(123)
-    first = MatchMaker(seed=7).make({"Red": "rule_based", "Blue": "benchmark_fixed"})
+    first = MatchMaker(seed=7).make({"Red": "benchmark_random", "Blue": "benchmark_fixed"})
     assert np.random.rand() == expected
-    second = MatchMaker(seed=7).make({"Red": "rule_based", "Blue": "benchmark_fixed"})
+    second = MatchMaker(seed=7).make({"Red": "benchmark_random", "Blue": "benchmark_fixed"})
     assert first == second
-    assert first["players"] == {"Red": "rule_based", "Blue": "benchmark_fixed"}
+    assert first["players"] == {"Red": "benchmark_random", "Blue": "benchmark_fixed"}
     assert len(first["teams"]["Red"]["InitialState"]) == 5
     assert first["teams"]["Blue"]["Agent"]["elements"][0]["name"] == "Blue_bmfixed_1"
 
 
 def test_worker_returns_only_remote_observations():
-    from acac.policies.rule_based import RuleBasedPolicy
     from acac.training.env.worker import Worker
 
     worker = Worker()
-    card = MatchMaker(seed=0).make({"Red": "rule_based", "Blue": "benchmark_fixed"})
-    output = worker.reset(card, remote=["Red"])
-    assert list(output.obs) == ["Red_rulebased:Agent_rulebased:Policy_rulebased"]
+    card = MatchMaker(seed=0).make({"Red": "benchmark_random", "Blue": "benchmark_fixed"})
+    output = worker.reset(card, remote=["Blue"])
+    # BenchMark は S方式なので、1機に1つの Agent
+    assert sorted(output.obs) == [
+        f"Blue_bmfixed_{i}:Agent_bmfixed:Policy_bmfixed" for i in range(1, 5)
+    ]
     assert set(output.spaces) == set(output.obs)
-    spaces = output.spaces
-    policy = RuleBasedPolicy()
-    policy.reset()
     for _ in range(3):
-        actions = {
-            k: policy.step(o, 0.0, False, None, k, *spaces[k]) for k, o in output.obs.items()
-        }
-        output = worker.step(actions)
+        # BenchMark は行動を参照しない(配布物の DummyPolicy と同じく None を渡す)
+        output = worker.step({k: None for k in output.obs})
         assert not output.done
     assert worker.steps == 3
     with pytest.raises(KeyError):

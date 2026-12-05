@@ -72,6 +72,8 @@
 
 実装は `src/acac/` に置き、提出物の入口と設定は `submission/<名前>/` に置く。組み立てスクリプトが両者を1つのディレクトリにまとめて zip にする。
 
+いまは `submission/` に提出物がない(テスト提出したルールベースは削除した。コミット `7b40149` に残る)。RL のモデルの提出物を作るときに追加する。
+
 ```text
 submission/<名前>/                 data/interim/submissions/<名前>/
 ├── __init__.py   ─┐                ├── __init__.py
@@ -85,14 +87,14 @@ src/acac/ ─────── 一部をコピー ──→
 
 ```bash
 # 組み立て(data/interim/submissions/<名前>/ と <名前>.zip ができる)
-python -m acac.tools.build_submission rule_based
+python -m acac.tools.build_submission <名前>
 
 # 組み立てたもので BenchMark と対戦する(/workspace から実行)
 python data/raw/simulator_dist/validate.py --youth 1 \
-  --myagent-module-path data/interim/submissions/rule_based \
+  --myagent-module-path data/interim/submissions/<名前> \
   --opponent-module-path data/raw/simulator_dist/Agents/BenchMark \
   --common-dir data/raw/simulator_dist/common \
-  --num-validation 1 --result-dir data/interim/results/rule_based
+  --num-validation 1 --result-dir data/interim/results/<名前>
 ```
 
 ### 組み立てスクリプトがすること

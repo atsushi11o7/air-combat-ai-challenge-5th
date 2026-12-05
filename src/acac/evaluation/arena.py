@@ -2,7 +2,7 @@
 
 陣営(Red / Blue)は試合ごとに入れ替える。
 
-    python -m acac.evaluation.arena rule_based benchmark_fixed -n 16 -w 8
+    python -m acac.evaluation.arena benchmark_random benchmark_fixed -n 16 -w 8
 """
 
 import argparse

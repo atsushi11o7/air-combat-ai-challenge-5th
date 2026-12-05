@@ -8,12 +8,12 @@ def write(root, relative, text=""):
 
 
 def test_bundled_relative_imports_are_resolved(tmp_path):
-    write(tmp_path, "__init__.py", "from .acac.policies.rule_based import Policy\n")
+    write(tmp_path, "__init__.py", "from .acac.policies.policy import Policy\n")
     write(tmp_path, "acac/__init__.py")
     write(tmp_path, "acac/agents/__init__.py")
     write(tmp_path, "acac/agents/agent.py")
     write(tmp_path, "acac/policies/__init__.py")
-    write(tmp_path, "acac/policies/rule_based.py", "from ..agents.agent import Agent\n")
+    write(tmp_path, "acac/policies/policy.py", "from ..agents.agent import Agent\n")
     assert find_unresolved_relative_imports(tmp_path) == []
 
 

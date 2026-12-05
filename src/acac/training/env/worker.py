@@ -31,7 +31,7 @@ def _is_escort(fighter) -> bool:
 
 
 def team_of(agent_name: str) -> str:
-    """Agent の fullName("Red_rulebased:Agent_rulebased:Policy_rulebased" など)から陣営を取り出す。"""
+    """Agent の fullName("Red_bmfixed_1:Agent_bmfixed:Policy_bmfixed" など)から陣営を取り出す。"""
     return agent_name.split("_", 1)[0]
 
 

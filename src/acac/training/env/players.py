@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ..paths import REPO_ROOT, SIMULATOR_DIST
+from ..paths import SIMULATOR_DIST
 
 
 @dataclass(frozen=True)
@@ -21,18 +21,6 @@ class Player:
     is_single: bool
     # None の Policy は行動を返さない(BenchMark のように Agent の中で判断が完結するもの)
     policy: Callable[[], Any] | None
-
-
-def _formation_agent():
-    from ...agents.formation_agent import FormationAgent
-
-    return FormationAgent
-
-
-def _rule_based_policy():
-    from ...policies.rule_based import RuleBasedPolicy
-
-    return RuleBasedPolicy()
 
 
 def _benchmark_agent():
@@ -55,13 +43,6 @@ def _benchmark_config(model_type: str) -> Callable[[], dict[str, Any]]:
 
 
 PLAYERS = {
-    "rule_based": Player(
-        model_id="rulebased",
-        agent_class=_formation_agent,
-        model_config=_read_json(REPO_ROOT / "submission" / "rule_based" / "config.json"),
-        is_single=False,
-        policy=_rule_based_policy,
-    ),
     "benchmark_fixed": Player(
         model_id="bmfixed",
         agent_class=_benchmark_agent,
