@@ -1,6 +1,6 @@
 # 強化学習の設計
 
-PPO で行動判断モデルを学習するための設計をまとめたもの。決まったことと未決のことを分けて書く。情報の基準日は2026年12月5日。
+PPO で行動判断モデルを学習するための設計をまとめたもの。決まったことと未決のことを分けて書く。情報の基準日は2026年12月6日。
 
 提出物の要件は [submission.md](submission.md)、Agent の書き方は [agent-implementation.md](agent-implementation.md) を参照。
 
@@ -13,7 +13,7 @@ PPO で行動判断モデルを学習するための設計をまとめたもの�
   - 勝敗を左右するセンサ(確率的なレーダ探知・誤差、航跡の統合)、人間介入モデル、誘導弾、BenchMark の判断まで移植が必要で、本物との差を方策に突かれるリスクがあるため
 - 学習と提出で、同じ Agent・Policy・Model のコードを使う。推論の経路が学習時と提出時でずれないようにするため
 - 模倣学習(BC)で初期化してから PPO で改善する。教師は BenchMark。BC の後は自己対戦の PPO を回す
-  - 手元の8試合で、ルールベース(`policies/rule_based.py`)は BenchMark と平均得点ではほぼ互角(0.52)だったが、1試合あたりの撃墜 1.6機に対して被撃墜 3.5機で、空対空戦闘は BenchMark が上。互角に見えるのは BenchMark が護衛対象機を狙わず、引き分けが多いため
+  - 手元の8試合で、自作のルールベース(テスト提出用。削除済みで、コミット `7b40149` に残る)は BenchMark と平均得点ではほぼ互角(0.52)だったが、1試合あたりの撃墜 1.6機に対して被撃墜 3.5機で、空対空戦闘は BenchMark が上。互角に見えるのは BenchMark が護衛対象機を狙わず、引き分けが多いため
 - 判断はできるだけモデルに任せる。こちらで決める固定値(行動の段階、射程の閾値など)は置かない
 - こちらが操作するのは戦闘機4機だけ。護衛対象機は操作できず、決められた軌道を自動で周回し、誘導弾を検知したときだけ自動で回避する。4機で、自陣の護衛対象機を守ることと、相手の護衛対象機を先に落とすことを両立させる
 
@@ -31,11 +31,8 @@ PPO で行動判断モデルを学習するための設計をまとめたもの�
 ```text
 src/acac/
 ├── agents/                 ← 同梱: 観測・行動の変換
-│   ├── formation_agent.py     ルールベース用
-│   ├── token_agent.py         RL 用(token と mask、旋回率・加減速・射撃目標)
-│   └── field.py               戦域の外に出ないための補正
+│   └── token_agent.py         RL 用(token と mask、旋回率・加減速・射撃目標)
 ├── policies/               ← 同梱: モデルの読み込み・行動の選択
-│   ├── rule_based.py
 │   └── neural.py
 ├── models/                 ← 同梱: ネットワーク。テンソルだけを扱う
 │   └── network.py
@@ -98,7 +95,7 @@ import BasicAgentUtility, BasicAirToAirCombatModels01, r8_contest_models
 
 | ファイル | 役割 |
 |---|---|
-| `env/players.py` | 対戦に出せる player(Agent クラス、modelConfig、S/M 方式、Policy)の一覧。ルールベース、BenchMark の `Fixed` / `Random` |
+| `env/players.py` | 対戦に出せる player(Agent クラス、modelConfig、S/M 方式、Policy)の一覧。いまは BenchMark の `Fixed` / `Random` |
 | `env/matchmaking.py` | 対戦カードを作る。配置は配布物のマッチメーカーで抽選し、Agent の割り当ては `src/fight.py` と同じ形で作る |
 | `env/score.py` | 試合の得点(`src/fight.py` と同じ式) |
 | `env/worker.py` | 1つの環境で試合を進める。Policy を学習側で動かす陣営(remote)の観測だけを返し、それ以外の陣営はワーカーの中の Policy で動かす |
@@ -110,7 +107,7 @@ import BasicAgentUtility, BasicAirToAirCombatModels01, r8_contest_models
 
 ### 速度
 
-`tracemalloc` なしで、ルールベース同士の試合を並列に回した実測値(1試合 = 1800秒分、判断周期1秒、torch・ray を読み込む構成で測定)。
+`tracemalloc` なしで、自作のルールベース(削除済み)同士の試合を並列に回した実測値(1試合 = 1800秒分、判断周期1秒、torch・ray を読み込む構成で測定)。
 
 | 並列数 | 全体の速度(シミュレーション秒/秒) | 1試合の実時間 |
 |---|---|---|
@@ -131,12 +128,12 @@ import BasicAgentUtility, BasicAirToAirCombatModels01, r8_contest_models
 
 ## 観測
 
-`agents/token_agent.py` の `TokenAgent`(`FormationAgent` を継承)が、entity ごとの token にする。座標はすべて陣営座標系で、方位は cos と sin にする。
+`agents/token_agent.py` の `TokenAgent` が、entity ごとの token にする。座標はすべて陣営座標系で、方位は cos と sin にする。
 
 | token | 最大数 | 中身 |
 |---|---|---|
-| `global` | 1 | 経過時間、生存機数、陣営の残弾、航跡の数 |
-| `own`(自機) | 4 | 生存、位置、針路、速度、残弾、射撃可否、飛行中の自弾の数、MWS の検出数 |
+| `global` | 1 | 経過時間、生存機数、陣営の残弾、航跡の数、陣営の場外ペナルティの累計 |
+| `own`(自機) | 4 | 生存、位置、針路、速度、残弾、射撃可否、飛行中の自弾の数、MWS の検出数、戦域からのはみ出し距離 |
 | `ownEscort`(自陣の護衛対象機) | 1 | 生存、位置、針路、速度。`/shared/fighter/<陣営>/<陣営>E` から読む |
 | `enemyEscort` | 1 | 敵の護衛対象機と推定した航跡を最後に見た位置と、その経過時間 |
 | `track`(敵の航跡) | 5 | 位置、針路、速度、護衛対象機らしさ、自機4機それぞれとの rNorm(3で切る) |
@@ -150,7 +147,7 @@ import BasicAgentUtility, BasicAirToAirCombatModels01, r8_contest_models
 - 数が変わるものは padding と mask で扱う。mask は加算ではなく `where` で入れ、attention の後の集約や loss でも改めて mask する
 - 位置の embedding を付けない self-attention は並べ替えに対して等変なので、IRST 航跡の並び順で目標を識別しない作りになる(並び順の利用はルールで禁止)
 - 観測は対戦ログに保存され、容量に上限がある([agent-implementation.md](agent-implementation.md))。token の数と特徴量の数は抑える
-- ルールベースを教師にするために入れた `FormationAgent` の観測(`rule`)は、教師を BenchMark にしたので外す
+- 場外ペナルティの累計は Ruler の observables に含まれないので、自機の位置と公開されているルールから Agent が毎秒計算する(自機の情報と公開情報だけを使うので、ルール上問題ない)
 
 ## 行動
 
@@ -166,7 +163,10 @@ import BasicAgentUtility, BasicAirToAirCombatModels01, r8_contest_models
   - 目標速度(`dstV`)や目標方向(`dstDir`)で指示しても、シミュレータの中で加速度・旋回率に換算され、性能の上下限でクリップされる。加速度・旋回率で直接指示する方が、行動とその結果が1対1で対応する
 - 段階に分けず連続値にするのは、こちらで決めた固定値で判断の幅を狭めないため。弱点は、左右どちらに避けるかで迷う場面で、分布の山が1つだと中間の直進に寄りやすいこと
 - 射撃目標の合法 mask は、シミュレータの条件だけで決める。撃てないとき(`launchable` が偽)と、航跡がないときは選べない。射程による制限は置かない(撃つかどうかはモデルに任せる)
-- 戦域の外に向かう旋回は、Agent が止める(`agents/field.py` の `keep_in_field`。ルールベースと共通)。境界の手前で外に向かっているときは、内側へ曲がる旋回率に置き換える。modelConfig の `keepInField` で切れる
+- 場外に出ることを防ぐマスクや補正は置かない。場外に出ても、陣営のペナルティの累計が10点に達するまでは得点に影響しないので、その範囲で場外を使うこと(誘導弾から逃げるために一時的に出るなど)も戦略になりうる。どこから引き返すかをこちらで決めると、戦略の幅を狭める
+  - 失格は負けとして試合の得点に出る。途中の報酬で場外を教えるかは、学習を見て決める
+  - 学習の初期は、境界の手前で引き返す BenchMark の BC から始めるので、場外に出すぎる心配は小さい
+- Agent があとから行動を書き換える処理は置かない。PPO はモデルが選んだ行動の確率で学習するので、実行された行動と食い違うと、選んでいない行動の結果で学習することになる
 - 機体どうしで資源を取り合う依存はないので、行動を逐次に解決する Executor は置かない。同じ目標を複数機で撃つかどうかは学習に任せる
 
 ## ネットワーク
@@ -219,8 +219,8 @@ import BasicAgentUtility, BasicAirToAirCombatModels01, r8_contest_models
 | 順 | 作業 | 状態 |
 |---|---|---|
 | 0 | 学習用の環境(試合の並列実行、対戦カード、得点)、評価(arena) | 済み |
-| 1 | 観測と行動(`TokenAgent`): token、旋回率・加減速・射撃目標 | 実装済み・未コミット。不要な定数(ルールベースの換算係数、射程の閾値)と `rule` の観測を外す |
-| 2 | ネットワーク: State Encoder、Query Decoder、Actor、非対称 Critic | 自機 token に head を付けた簡易版がある(未コミット)。上の構成で作り直す |
+| 1 | 観測と行動(`TokenAgent`): token、旋回率・加減速・射撃目標 | 未着手(先行して書いた版は、設計を固める前のものだったので削除した) |
+| 2 | ネットワーク: State Encoder、Query Decoder、Actor、非対称 Critic | 未着手 |
 | 3 | BC の教師データ: BenchMark の試合から観測と行動のラベルを集める | 未着手 |
 | 4 | BC の学習 | 未着手 |
 | 5 | PPO の学習ループ: rollout(推論をまとめる)、報酬、GAE、更新、対戦相手の管理、チェックポイント | 未着手 |
@@ -228,6 +228,7 @@ import BasicAgentUtility, BasicAirToAirCombatModels01, r8_contest_models
 
 ## 未決のこと
 
+- 判断周期の長さ。学習中は固定にする(同じ行動でも周期によって意味が変わり、途中で切り替えると慣れ直しが要るため)。1秒から始め、長さは試行錯誤で決める。提出物の判断周期もこちらで決められる
 - 途中の報酬を入れるか
 - rollout 中の推論をまとめる方法(ワーカーの結果を1件ずつ推論すると、ランダムな重みの試行で実時間の約4割が推論だった)
 - BenchMark が飛ばしている間に TokenAgent の観測を記録する方法
