@@ -33,6 +33,29 @@ class Player:
     policy: Callable[[], Any] | None
 
 
+def _token_agent():
+    from ...agents.token_agent import TokenAgent
+
+    return TokenAgent
+
+
+# 判断周期の秒数。学習中は固定にする(docs/rl-design.md の「未決のこと」)
+TOKEN_AGENT_INTERVAL = 1.0
+
+
+def _token_config() -> dict[str, Any]:
+    step = TOKEN_AGENT_INTERVAL
+    return {
+        "interval": {
+            "unit": "time",
+            "step": step,
+            "perceive": step,
+            "control": step,
+            "behave": step,
+        }
+    }
+
+
 def _benchmark_agent():
     from BasicAirToAirCombatModels01 import BasicAACRuleBasedAgent01
 
@@ -53,6 +76,14 @@ def _benchmark_config(model_type: str) -> Callable[[], dict[str, Any]]:
 
 
 PLAYERS = {
+    # 行動は学習側(remote)のポリシーが決める。ワーカーの中で動かす Policy はまだない
+    "token": Player(
+        model_id="token",
+        agent_class=_token_agent,
+        model_config=_token_config,
+        is_single=False,
+        policy=None,
+    ),
     "benchmark_fixed": Player(
         model_id="bmfixed",
         agent_class=_benchmark_agent,

@@ -42,10 +42,7 @@ def test_match_maker_is_reproducible_and_keeps_global_random_state():
     assert first["teams"]["Blue"]["Agent"]["elements"][0]["name"] == "Blue_bmfixed_1"
 
 
-def test_worker_returns_only_remote_observations():
-    from acac.training.env.worker import Worker
-
-    worker = Worker()
+def test_worker_returns_only_remote_observations(worker):
     card = MatchMaker(seed=0).make({"Red": "benchmark_random", "Blue": "benchmark_fixed"})
     output = worker.reset(card, remote=["Blue"])
     # BenchMark は S方式なので、1機に1つの Agent
