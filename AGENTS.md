@@ -46,6 +46,7 @@
 - Lint/format は **ruff**(`line-length=100`, `target-version=py310`, ルール: `E,F,I,B,UP`、`E501`は無視)
 - コミット前に `ruff check --fix .` と `ruff format .` を通す
 - マジックナンバーや非自明な仕様(シミュレータのエッジケース等)のみコメントを残す
+- Docstring は Google 形式(`Args:` / `Returns:` / `Raises:` / `Attributes:`)。本文は日本語
 
 ## Git運用
 

@@ -53,7 +53,13 @@ def _to_json(value):
 
 
 class MatchMaker:
-    """対戦カードを作る。配置の抽選は配布物のマッチメーカー、Agent の割り当てはこちらで行う。"""
+    """対戦カードを作る。
+
+    配置の抽選は配布物のマッチメーカー、Agent の割り当てはこちらで行う。
+
+    Args:
+        seed: 配置の抽選と、試合ごとの seed の乱数の seed。
+    """
 
     def __init__(self, seed: int):
         from r8_contest_models.R8ContestTwoTeamCombatMatchMaker import (
@@ -72,7 +78,17 @@ class MatchMaker:
         self._seeds = np.random.default_rng(seed)
 
     def make(self, players: dict[str, str]) -> dict[str, Any]:
-        """players は陣営名 → player 名(`players.PLAYERS` のキー)。"""
+        """次の試合の対戦カードを作る。
+
+        Args:
+            players: 陣営名から player 名(`players.PLAYERS` のキー)への対応。両陣営が必要。
+
+        Returns:
+            JSON にできる対戦カード。``teams``、``common``、``players``、``seed`` を持つ。
+
+        Raises:
+            ValueError: players に両陣営がそろっていない場合。
+        """
         if set(players) != set(TEAMS):
             raise ValueError(f"players には {TEAMS} の両方が必要: {players}")
         saved = np.random.get_state()

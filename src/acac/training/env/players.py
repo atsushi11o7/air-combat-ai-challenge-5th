@@ -14,12 +14,22 @@ from ..paths import SIMULATOR_DIST
 
 @dataclass(frozen=True)
 class Player:
-    # Agent 名や Policy 名の一部になる。fight.py と同じく名前を "_" で区切って陣営を取り出すので "_" を含めない
+    """対戦に出せる行動判断モデル。
+
+    Attributes:
+        model_id: Agent 名や Policy 名の一部になる識別子。fight.py と同じく名前を "_" で区切って
+            陣営を取り出すので "_" を含めない。
+        agent_class: Agent クラスを返す関数。
+        model_config: modelConfig を返す関数。
+        is_single: S方式なら True、M方式なら False。
+        policy: Policy を作る関数。None なら行動を返さない(BenchMark のように Agent の中で判断が
+            完結するもの)。
+    """
+
     model_id: str
     agent_class: Callable[[], type]
     model_config: Callable[[], dict[str, Any]]
     is_single: bool
-    # None の Policy は行動を返さない(BenchMark のように Agent の中で判断が完結するもの)
     policy: Callable[[], Any] | None
 
 
@@ -64,7 +74,17 @@ NUM_FIGHTERS = 4
 
 
 def agent_dispatcher(team: str, player: Player) -> dict[str, Any]:
-    """陣営の AgentConfigDispatcher を作る。src/fight.py の R8ContestMatchMakerForEvaluation.setAgent と同じ形。"""
+    """陣営の AgentConfigDispatcher を作る。
+
+    src/fight.py の R8ContestMatchMakerForEvaluation.setAgent と同じ形にする。
+
+    Args:
+        team: 陣営名。
+        player: その陣営の player。
+
+    Returns:
+        AgentConfigDispatcher の group の設定。
+    """
     model, policy = "Agent_" + player.model_id, "Policy_" + player.model_id
     if player.is_single:
         # 1機に1インスタンス。name を変え、port はすべて "0"

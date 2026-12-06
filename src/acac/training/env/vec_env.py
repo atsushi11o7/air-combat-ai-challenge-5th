@@ -17,13 +17,27 @@ _CONTEXT = mp.get_context("spawn")
 
 @dataclass
 class Received:
+    """ワーカーから届いた結果。
+
+    Attributes:
+        index: ワーカーの番号。
+        output: ワーカーの出力。None ならワーカーが失敗した(作り直し済み)。その試合は捨てて、
+            新しい試合を reset する。
+        error: 失敗したときのエラーの内容。
+    """
+
     index: int
-    # None のときはワーカーが失敗した(作り直し済み)。その試合は捨てて、新しい試合を reset する
     output: StepOutput | None
     error: str | None = None
 
 
 class VecEnv:
+    """複数のワーカーを子プロセスで動かす。
+
+    Args:
+        num_workers: ワーカーの数。
+    """
+
     def __init__(self, num_workers: int):
         self.num_workers = num_workers
         self._processes: list[Any] = [None] * num_workers
@@ -63,13 +77,35 @@ class VecEnv:
         self._waiting[index] = True
 
     def reset(self, index: int, card: dict[str, Any], remote: list[str]):
+        """ワーカーに試合の開始を送る。結果は receive で受け取る。
+
+        Args:
+            index: ワーカーの番号。
+            card: 対戦カード。
+            remote: Policy を学習側で動かす陣営の一覧。
+        """
         self._send(index, ("reset", card, remote))
 
     def step(self, index: int, actions: dict[str, Any]):
+        """ワーカーに行動を送る。結果は receive で受け取る。
+
+        Args:
+            index: ワーカーの番号。
+            actions: remote の陣営の Agent ごとの行動。
+        """
         self._send(index, ("step", actions))
 
     def receive(self, timeout: float | None = None) -> list[Received]:
-        """結果の届いたワーカーの分を返す。何も待っていなければ空。"""
+        """結果の届いたワーカーの分を返す。
+
+        失敗したワーカーは作り直してから返す。
+
+        Args:
+            timeout: 待つ秒数。None なら1件届くまで待つ。
+
+        Returns:
+            届いた結果のリスト。何も待っていなければ空。
+        """
         waiting = {self._conns[i]: i for i in range(self.num_workers) if self._waiting[i]}
         if not waiting:
             return []

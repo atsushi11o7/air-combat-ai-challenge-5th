@@ -31,24 +31,39 @@ def _is_escort(fighter) -> bool:
 
 
 def team_of(agent_name: str) -> str:
-    """Agent の fullName("Red_bmfixed_1:Agent_bmfixed:Policy_bmfixed" など)から陣営を取り出す。"""
+    """Agent の fullName から陣営を取り出す。
+
+    Args:
+        agent_name: Agent の fullName("Red_bmfixed_1:Agent_bmfixed:Policy_bmfixed" など)。
+
+    Returns:
+        陣営名。
+    """
     return agent_name.split("_", 1)[0]
 
 
 @dataclass
 class StepOutput:
-    # remote の陣営の Agent ごとの観測
+    """ワーカーが1回の reset / step で返すもの。
+
+    Attributes:
+        obs: remote の陣営の Agent ごとの観測。
+        agent_done: remote の陣営の Agent ごとの終了。終了した Agent は次の obs に含まれない。
+        done: 試合が終わったか。
+        spaces: reset の直後だけ入る。Agent ごとの (observation_space, action_space)。
+        result: 試合の終了時だけ入る。
+    """
+
     obs: dict[str, Any]
-    # remote の陣営の Agent ごとの終了。終了した Agent は次の obs に含まれない
     agent_done: dict[str, bool]
     done: bool
-    # reset の直後だけ入る。Agent ごとの (observation_space, action_space)
     spaces: dict[str, tuple[Any, Any]] | None = None
-    # 試合の終了時だけ入る
     result: dict[str, Any] | None = None
 
 
 class Worker:
+    """1つの環境を持ち、対戦カードを受け取って1試合ずつ進める。"""
+
     def __init__(self):
         _import_simulator()
         from ASRCAISim1.common import addPythonClass
@@ -80,7 +95,13 @@ class Worker:
         self.policies: dict[str, Any] = {}
 
     def _apply_card(self, card):
-        """src/fight.py の managerConfigReplacer / factoryConfigReplacer と同じ置き換え。"""
+        """対戦カードを環境の設定に反映する。
+
+        src/fight.py の managerConfigReplacer / factoryConfigReplacer と同じ置き換えをする。
+
+        Args:
+            card: 対戦カード。
+        """
         from ASRCAISim1.core import nljson
 
         manager = self.env.manager
@@ -96,7 +117,15 @@ class Worker:
         self.env.requestReconfigure(manager_config, factory_config)
 
     def reset(self, card: dict[str, Any], remote: list[str]) -> StepOutput:
-        """remote は Policy を学習側で動かす陣営の一覧。"""
+        """対戦カードの試合を始める。
+
+        Args:
+            card: 対戦カード。
+            remote: Policy を学習側で動かす陣営の一覧。
+
+        Returns:
+            remote の陣営の最初の観測と、観測・行動の空間。
+        """
         self.card, self.remote = card, set(remote)
         self._apply_card(card)
         self.policies = {}
@@ -120,12 +149,31 @@ class Worker:
         return output
 
     def step(self, actions: dict[str, Any]) -> StepOutput:
+        """remote の陣営の行動で試合を進める。
+
+        Args:
+            actions: remote の陣営の Agent ごとの行動。
+
+        Returns:
+            次の観測。試合が終わった場合は結果も入る。
+
+        Raises:
+            KeyError: 観測のあった Agent の行動が足りない場合。
+        """
         return self._advance(actions)
 
     def _advance(self, remote_actions: dict[str, Any] | None) -> StepOutput:
         """remote の陣営の行動で1ステップ進め、次に remote の観測が来るか試合が終わるまで進める。
 
-        remote_actions が None のときは、remote の観測があればすぐ返す(reset の直後)。
+        Args:
+            remote_actions: remote の陣営の Agent ごとの行動。None のときは、remote の観測があれば
+                すぐ返す(reset の直後)。
+
+        Returns:
+            次の観測。試合が終わった場合は結果も入る。
+
+        Raises:
+            KeyError: 観測のあった Agent の行動が足りない場合。
         """
         while True:
             remote_obs = {k: o for k, o in self.obs.items() if team_of(k) in self.remote}
@@ -207,7 +255,14 @@ class Worker:
 
 
 def run_worker(conn):
-    """子プロセスの入口。("reset", card, remote) / ("step", actions) / ("close",) を受け、結果を返す。"""
+    """子プロセスの入口。メッセージを受けて Worker を動かし、結果を返す。
+
+    受けるメッセージは ("reset", card, remote) / ("step", actions) / ("close",)。
+    返すメッセージは ("ok", StepOutput) か ("error", traceback)。エラーの後は終了する。
+
+    Args:
+        conn: 親プロセスとの Pipe。
+    """
     worker = Worker()
     conn.send(("ready", None))
     while True:

@@ -24,7 +24,22 @@ NUM_FIGHTERS = 4
 def run_matches(
     player: str, opponent: str, num_matches: int, num_workers: int, seed: int, log=print
 ) -> list[dict[str, Any]]:
-    """結果には、その試合で player が付いた陣営を "side" として足す。"""
+    """2つの player の試合を、陣営を入れ替えながら並列に回す。
+
+    Args:
+        player: 集計の主体になる player 名。
+        opponent: 相手の player 名。
+        num_matches: 試合数。
+        num_workers: ワーカーの数。
+        seed: 対戦カードの seed。
+        log: 途中経過を出す関数。
+
+    Returns:
+        試合ごとの結果。player が付いた陣営を "side" として足したもの。
+
+    Raises:
+        RuntimeError: ワーカーの失敗が試合数を超えた場合。
+    """
     maker = MatchMaker(seed)
     cards = []
     for i in range(num_matches):
@@ -71,7 +86,14 @@ def _format(result, done, total) -> str:
 
 
 def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
-    """player(結果の "side" の陣営)から見た集計。"""
+    """player(結果の "side" の陣営)から見て集計する。
+
+    Args:
+        results: run_matches の結果。
+
+    Returns:
+        平均得点、勝敗、命中率などの集計。
+    """
     total = len(results)
     if total == 0:
         return {"matches": 0}

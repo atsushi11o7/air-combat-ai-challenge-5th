@@ -27,6 +27,11 @@ IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc")
 
 
 def bundle_package(destination: Path) -> None:
+    """acac のうち提出物に同梱する部分をコピーする。
+
+    Args:
+        destination: コピー先のディレクトリ。まだ存在しないこと。
+    """
     destination.mkdir()
     for name in BUNDLED_PATHS:
         source = PACKAGE_DIR / name
@@ -37,6 +42,14 @@ def bundle_package(destination: Path) -> None:
 
 
 def check_required_files(output_dir: Path) -> None:
+    """提出物に必須のファイルと関数があるか確かめる。
+
+    Args:
+        output_dir: 組み立てた提出物のディレクトリ。
+
+    Raises:
+        ValueError: 必須のファイルか関数がない場合。
+    """
     for name in ("__init__.py", "args.json"):
         if not (output_dir / name).is_file():
             raise ValueError(f"必須ファイルがありません: {name}")
@@ -48,7 +61,14 @@ def check_required_files(output_dir: Path) -> None:
 
 
 def find_absolute_acac_imports(output_dir: Path) -> list[str]:
-    """開発環境では動くが提出先では失敗する `import acac` を探す。"""
+    """開発環境では動くが提出先では失敗する `import acac` を探す。
+
+    Args:
+        output_dir: 組み立てた提出物のディレクトリ。
+
+    Returns:
+        見つかった import の位置("ファイル:行")のリスト。
+    """
     found = []
     for path in output_dir.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
@@ -67,6 +87,12 @@ def find_unresolved_relative_imports(output_dir: Path) -> list[str]:
     """提出物の外や、同梱していないモジュールを指す相対 import を探す。
 
     同梱する側から training/ などを相対 import すると、開発環境では動くが提出物では失敗する。
+
+    Args:
+        output_dir: 組み立てた提出物のディレクトリ。
+
+    Returns:
+        見つかった import の位置と理由のリスト。
     """
     found = []
     for path in output_dir.rglob("*.py"):
@@ -105,6 +131,14 @@ assert isinstance(module.getUserPolicy(args), StandalonePolicy)
 
 
 def run_smoke_test(output_dir: Path) -> None:
+    """インストール済みの acac が見えない別プロセスで提出物を読み込み、4つの関数を呼ぶ。
+
+    Args:
+        output_dir: 組み立てた提出物のディレクトリ。
+
+    Raises:
+        ValueError: 読み込みか関数の呼び出しに失敗した場合。
+    """
     result = subprocess.run(
         [sys.executable, "-B", "-c", SMOKE_TEST, str(output_dir.parent), output_dir.name],
         cwd=output_dir.parent,
@@ -116,6 +150,17 @@ def run_smoke_test(output_dir: Path) -> None:
 
 
 def build(name: str) -> Path:
+    """提出物を組み立て、検査して zip にする。
+
+    Args:
+        name: submission/ 配下のディレクトリ名。
+
+    Returns:
+        作った zip のパス。
+
+    Raises:
+        ValueError: 入口がない場合や、検査に失敗した場合。
+    """
     source_dir = REPO_ROOT / "submission" / name
     if not source_dir.is_dir():
         raise ValueError(f"提出物の入口がありません: {source_dir}")
