@@ -151,7 +151,7 @@ import BasicAgentUtility, BasicAirToAirCombatModels01, r8_contest_models
 | 戦域からのはみ出し距離 | max(\|x\| − 150km, \|y\| − 150km, 0) | 100km |
 | 場外ペナルティの累計 | 陣営の合計(正の値、単位は点) | 失格の10点(1で失格) |
 | 残弾 | | 1機6発、陣営24発 |
-| rNorm | `calcRNorm`(RTail=0、RHead=1) | 3で切る |
+| rNorm | `calcRNorm`(RTail=0、RHead=1) | 上限だけ3で切る(RTail より近いと負になるが有限) |
 
 ### token
 
@@ -179,7 +179,7 @@ import BasicAgentUtility, BasicAirToAirCombatModels01, r8_contest_models
 | 名前 | 形 | 内容 |
 |---|---|---|
 | 各 token の枠 | (最大数,) | 上の表 |
-| `legal.target` | (4, 6) | 射撃目標の合法 mask。列0(撃たない)は常に真。列 j は、その自機が生存していて射撃可能(`launchable`)で、航跡 j があるときだけ真 |
+| `legal_target` | (4, 6) | 射撃目標の合法 mask。列0(撃たない)は常に真。列 j は、その自機が生存していて射撃可能(`launchable`)で、航跡 j があるときだけ真 |
 | `fighter_valid` | (4,) | 観測の時点で自機が生存しているか。偽の機体の行動はシミュレータが無視するので、PPO の log prob と entropy の集計から除く(rollout にも保存する) |
 
 - mask は加算ではなく `where` で入れ、attention の後の集約や loss でも改めて mask する
