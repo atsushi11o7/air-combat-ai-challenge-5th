@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 from gymnasium import spaces
 
-# token の配列の型。ニューラルネットの標準の精度で、float64 の半分のメモリで済む
+# token の配列の型。
 FLOAT = np.float32
 
 # 枠の数(配列の形を固定するための最大数)
