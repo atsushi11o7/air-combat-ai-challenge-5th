@@ -33,7 +33,8 @@ src/acac/
 ├── agents/                 ← 同梱: 観測・行動の変換
 │   ├── obs_spec.py            観測の仕様(token の種類・最大数・特徴量の順序と尺度・dtype・mask の意味)
 │   ├── tokens.py              抽出済みの値から token と mask の配列を作る(シミュレータに依存しない)
-│   └── token_agent.py         Agent。observables の読み取り、truth の照合、ペナルティの累計、指令の出力
+│   ├── observer.py            4機の observables の読み取り、truth の照合、ペナルティの累計(BC の記録と共通)
+│   └── token_agent.py         Agent。observer で観測を作り、行動を指令にする
 ├── policies/               ← 同梱: モデルの読み込み・行動の選択
 │   └── neural.py
 ├── models/                 ← 同梱: ネットワーク。テンソルだけを扱う
@@ -132,7 +133,7 @@ import BasicAgentUtility, BasicAirToAirCombatModels01, r8_contest_models
 
 ## 観測
 
-`agents/token_agent.py` の `TokenAgent` が、entity ごとの token にする。token は種類ごとに (最大数, 特徴量) の `float32` 配列と、枠が有効かどうかの `bool` の mask の組。空いた枠は0で埋める。ネットワークは種類ごとに別の線形層で埋め込む。
+`agents/token_agent.py` の `TokenAgent` が、`agents/observer.py` の `TokenObserver` で entity ごとの token にする。token は種類ごとに (最大数, 特徴量) の `float32` 配列と、枠が有効かどうかの `bool` の mask の組。空いた枠は0で埋める。ネットワークは種類ごとに別の線形層で埋め込む。
 
 ### 単位と尺度
 
