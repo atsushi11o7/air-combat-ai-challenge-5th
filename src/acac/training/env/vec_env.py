@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from multiprocessing.connection import wait
 from typing import Any
 
+from . import rdseed_fix
 from .worker import StepOutput, run_worker
 
 # 学習側は CUDA を使うので fork しない
@@ -44,6 +45,9 @@ class VecEnv:
         self._conns: list[Any] = [None] * num_workers
         self._waiting = [False] * num_workers
         self.restarts = 0
+        # AMD Zen 5 の RDSEED の不具合で reset が失敗するのを避ける(native/README.md)。
+        # spawn で起動するワーカーは、ここで設定した LD_PRELOAD を引き継ぐ
+        self.preload = rdseed_fix.enable()
         for index in range(num_workers):
             self._start(index)
         for index in range(num_workers):
