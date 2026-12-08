@@ -14,6 +14,8 @@ from acac.models.network import (
     entropy,
     log_prob,
     sample,
+    yaw_index,
+    yaw_values,
 )
 
 PRIVILEGED_DIMS = {"aircraft": 7, "missile": 5}
@@ -73,10 +75,11 @@ def _permute(obs, name, order):
 def test_output_shapes(model):
     batch = collate([_observation(), _observation(tracks=0)])
     out = model(batch, _privileged(2))
-    assert out.motion.shape == (2, spec.NUM_FIGHTERS, 2, 2)
+    assert out.yaw.shape == (2, spec.NUM_FIGHTERS, model.config.yaw_bins)
+    assert out.accel.shape == (2, spec.NUM_FIGHTERS, 2)
     assert out.target.shape == (2, spec.NUM_FIGHTERS, spec.NUM_TARGETS)
     assert out.value.shape == (2,)
-    assert (out.motion >= 1.0).all()
+    assert (out.accel >= 1.0).all()
     assert model(batch).value is None
 
 
@@ -96,7 +99,8 @@ def test_bearing_slot_order_does_not_change_output(model):
     order = np.random.default_rng(0).permutation(spec.MAX_IRST)
     first = model(collate([obs]))
     second = model(collate([_permute(obs, "irst", order)]))
-    torch.testing.assert_close(first.motion, second.motion, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(first.yaw, second.yaw, atol=1e-4, rtol=1e-5)
+    torch.testing.assert_close(first.accel, second.accel, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(first.target, second.target, atol=1e-4, rtol=1e-5)
 
 
@@ -118,6 +122,7 @@ def test_dead_fighters_are_excluded_from_log_prob_and_entropy(model):
     actions = sample(out)
     other = {k: v.clone() for k, v in actions.items()}
     other["motion"][0, 0] = -actions["motion"][0, 0]
+    other["yaw"][0, 0] = model.config.yaw_bins - 1 - actions["yaw"][0, 0]
     valid = obs["fighter_valid"]
     # 撃墜された機体の行動を変えても log prob は変わらない
     torch.testing.assert_close(log_prob(out, actions, valid), log_prob(out, other, valid))
@@ -129,7 +134,8 @@ def test_dead_fighters_are_excluded_from_log_prob_and_entropy(model):
 def test_all_fighters_dead_gives_finite_output(model):
     obs = collate([_observation(fighters=tuple(Fighter(alive=False) for _ in range(4)))])
     out = model(obs, _privileged(1))
-    assert torch.isfinite(out.motion).all()
+    assert torch.isfinite(out.yaw).all()
+    assert torch.isfinite(out.accel).all()
     assert torch.isfinite(out.value).all()
 
 
@@ -138,7 +144,8 @@ def test_privileged_input_does_not_change_actor_output(model):
     obs = collate([_observation(), _observation(tracks=5)])
     without = model(obs)
     with_privileged = model(obs, _privileged(2))
-    torch.testing.assert_close(without.motion, with_privileged.motion, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(without.yaw, with_privileged.yaw, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(without.accel, with_privileged.accel, atol=0.0, rtol=0.0)
     torch.testing.assert_close(without.target, with_privileged.target, atol=0.0, rtol=0.0)
 
 
@@ -146,7 +153,7 @@ def test_mixed_precision_outputs_float32(model):
     obs = collate([_observation(fighters=(_fighter(0.0, launchable=False), *[_fighter(0.0)] * 3))])
     with torch.autocast("cpu", dtype=torch.float16):
         out = model(obs, _privileged(1))
-    for tensor in (out.motion, out.target, out.value):
+    for tensor in (out.yaw, out.accel, out.target, out.value):
         assert tensor.dtype == torch.float32
         assert torch.isfinite(tensor).all()
     assert (out.target[~obs["legal_target"]] == ILLEGAL_LOGIT).all()
@@ -168,3 +175,19 @@ def test_actor_size_is_about_one_million():
     model = PolicyNetwork(ModelConfig())
     count = sum(p.numel() for p in model.parameters())
     assert 0.8e6 < count < 1.5e6
+
+
+def test_yaw_bins_map_to_commands():
+    values = yaw_values(21)
+    assert values[0] == -1.0 and values[10] == 0.0 and values[20] == 1.0
+    labels = torch.tensor([-1.0, -0.96, 0.0, 0.04, 0.06, 1.0, 1.3])
+    assert yaw_index(labels, 21).tolist() == [0, 0, 10, 10, 11, 20, 20]
+
+
+def test_sample_returns_command_of_chosen_yaw_bin(model):
+    out = model(collate([_observation(), _observation(tracks=3)]))
+    for deterministic in (False, True):
+        actions = sample(out, deterministic)
+        expected = yaw_values(model.config.yaw_bins)[actions["yaw"]]
+        torch.testing.assert_close(actions["motion"][..., 0], expected)
+        assert (actions["motion"].abs() <= 1.0).all()

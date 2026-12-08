@@ -81,11 +81,12 @@ def test_batches_cover_every_sample_once(data_dir):
     assert sorted(times.tolist()) == sorted(data.tensors["time"].tolist())
 
 
-def _output(alpha_beta_accel, logits=None, batch=2):
-    motion = torch.full((batch, 4, 2, 2), 2.0)
-    motion[..., 1, 0], motion[..., 1, 1] = alpha_beta_accel
+def _output(alpha_beta_accel, logits=None, batch=2, yaw=None):
+    accel = torch.empty(batch, 4, 2)
+    accel[..., 0], accel[..., 1] = alpha_beta_accel
     target = logits if logits is not None else torch.zeros(batch, 4, spec.NUM_TARGETS)
-    return PolicyOutput(motion=motion, target=target)
+    yaw = yaw if yaw is not None else torch.zeros(batch, 4, 21)
+    return PolicyOutput(yaw=yaw, accel=accel, target=target)
 
 
 def _labels(batch=2):
@@ -118,6 +119,18 @@ def test_invalid_labels_are_ignored():
     assert after["target_ce"] == pytest.approx(base["target_ce"])
 
 
+def test_yaw_loss_uses_nearest_bin():
+    labels = _labels()
+    labels["motion"][..., 0] = 0.96  # 最も近い選択肢は +1(番号 20)
+    yaw = torch.zeros(2, 4, 21)
+    yaw[..., 20] = 10.0
+    _, right = bc_loss(_output((3.0, 1.2), yaw=yaw), labels, LossConfig())
+    yaw = torch.zeros(2, 4, 21)
+    yaw[..., 19] = 10.0
+    _, wrong = bc_loss(_output((3.0, 1.2), yaw=yaw), labels, LossConfig())
+    assert right["yaw_nll"] < 1e-3 < wrong["yaw_nll"]
+
+
 def test_fire_weight_emphasizes_fired_samples():
     labels = _labels()
     labels["target"][0, 0] = 1
@@ -144,8 +157,8 @@ def test_run_trains_and_saves_checkpoints(data_dir, tmp_path):
         "grad_clip": 1.0,
         "model": {"d_model": 32, "num_heads": 2, "ffn_dim": 64, "encoder_layers": 1,
                   "decoder_layers": 1},
-        "loss": {"label_clip": 0.98, "accel_target": [3.0, 1.2], "accel_weight": 1.0,
-                 "target_weight": 1.0, "fire_weight": 1.0},
+        "loss": {"accel_target": [3.0, 1.2], "accel_weight": 1.0, "target_weight": 1.0,
+                 "fire_weight": 1.0},
     }  # fmt: skip
     out = tmp_path / "out"
     result = train.run(config, out, data_dir=data_dir, log=lambda _: None)

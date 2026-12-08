@@ -145,7 +145,8 @@ def run(config: dict[str, Any], out_dir: Path, data_dir: Path | None = None, log
             f"[{epoch}/{config['epochs']}] train {result['train_loss']:.4f} "
             f"val {result['val_loss']:.4f} (yaw {result['val_yaw_nll']:.3f} "
             f"accel {result['val_accel_kl']:.3f} target {result['val_target_ce']:.4f}) "
-            f"yaw_mae {result['yaw_mae']:.3f} fire P/R {result['fire_precision']:.2f}/"
+            f"yaw_mae {result['yaw_mae']:.3f} edge/center {result['yaw_edge']:.2f}/"
+            f"{result['yaw_center']:.2f} fire P/R {result['fire_precision']:.2f}/"
             f"{result['fire_recall']:.2f} accel {result['accel_mean']:+.2f} "
             f"neg {result['accel_negative']:.2f} ({result['seconds']:.0f}秒)"
         )

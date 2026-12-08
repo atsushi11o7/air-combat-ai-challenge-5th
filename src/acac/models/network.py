@@ -31,6 +31,7 @@ class ModelConfig:
         encoder_layers: State Encoder の層数。
         decoder_layers: Query Decoder の層数。
         critic_layers: 特権情報の Encoder の層数。
+        yaw_bins: 旋回率の選択肢の数。-1〜+1 を等間隔に分ける(奇数なら 0 を含む)。
         privileged_dims: 特権情報の種類ごとの特徴量の数。空なら Critic を作らない。
     """
 
@@ -40,6 +41,7 @@ class ModelConfig:
     encoder_layers: int = 3
     decoder_layers: int = 2
     critic_layers: int = 2
+    yaw_bins: int = 21
     privileged_dims: dict[str, int] = field(default_factory=dict)
 
 
@@ -48,12 +50,14 @@ class PolicyOutput:
     """ネットワークの出力。
 
     Attributes:
-        motion: (B, 機体, 2, 2)。旋回率・加減速それぞれの Beta 分布の (α, β)。
+        yaw: (B, 機体, 旋回率の選択肢)。旋回率の logit。
+        accel: (B, 機体, 2)。加減速の Beta 分布の (α, β)。
         target: (B, 機体, 射撃目標)。射撃目標の logit。選べない選択肢は ILLEGAL_LOGIT。
         value: (B,)。陣営の価値。特権情報を渡したときだけ入る。
     """
 
-    motion: torch.Tensor
+    yaw: torch.Tensor
+    accel: torch.Tensor
     target: torch.Tensor
     value: torch.Tensor | None = None
 
@@ -206,7 +210,10 @@ class PolicyNetwork(nn.Module):
         self.decoder = nn.ModuleList(DecoderLayer(config) for _ in range(config.decoder_layers))
         self.decoder_norm = nn.LayerNorm(d)
 
-        self.motion_head = _mlp(d, d, 4)
+        # 旋回率は選択肢、加減速は Beta 分布。旋回率の教師(BenchMark)は「まっすぐ」と「左右いっぱい」
+        # に集中していて、山が1つの Beta 分布では表せなかった(docs/rl-design.md の BC)
+        self.yaw_head = _mlp(d, d, config.yaw_bins)
+        self.accel_head = _mlp(d, d, 2)
         self.no_fire_head = _mlp(d, d, 1)
         self.pointer_query = nn.Linear(d, d)
         self.pointer_key = nn.Linear(d, d)
@@ -247,8 +254,8 @@ class PolicyNetwork(nn.Module):
         query = self.decoder_norm(query)
 
         # 混合精度でも、mask(-1e9 は float16 の範囲外)と分布の計算は float32 で行う
-        motion = nn.functional.softplus(self.motion_head(query).float()) + 1.0
-        motion = motion.view(batch, spec.NUM_FIGHTERS, 2, 2)
+        yaw = self.yaw_head(query).float()
+        accel = nn.functional.softplus(self.accel_head(query).float()) + 1.0
 
         keys = self.pointer_key(memory[:, self.track_slice])
         pointer = torch.einsum("bfd,btd->bft", self.pointer_query(query), keys)
@@ -266,11 +273,40 @@ class PolicyNetwork(nn.Module):
                 [memory[:, 0], _masked_mean(memory, valid), _masked_mean(p, p_valid)], dim=-1
             )
             value = self.value_head(features).squeeze(-1).float()
-        return PolicyOutput(motion=motion, target=target, value=value)
+        return PolicyOutput(yaw=yaw, accel=accel, target=target, value=value)
 
 
-def _motion_distribution(out: PolicyOutput) -> Beta:
-    return Beta(out.motion[..., 0], out.motion[..., 1])
+def yaw_values(bins: int, device=None) -> torch.Tensor:
+    """旋回率の選択肢の値(-1〜+1 を等間隔)。
+
+    Args:
+        bins: 選択肢の数。
+        device: テンソルを置くデバイス。
+
+    Returns:
+        (bins,) の値。
+    """
+    # linspace だと真ん中がちょうど 0 にならない(まっすぐ飛ぶ指令がずれる)ので、整数から作る
+    steps = torch.arange(bins, device=device, dtype=torch.float32)
+    return (2.0 * steps - (bins - 1)) / (bins - 1)
+
+
+def yaw_index(yaw: torch.Tensor, bins: int) -> torch.Tensor:
+    """-1〜+1 の旋回率を、最も近い選択肢の番号にする。
+
+    Args:
+        yaw: 旋回率。範囲外はクリップする。
+        bins: 選択肢の数。
+
+    Returns:
+        yaw と同じ形の番号。
+    """
+    unit = (yaw.clamp(-1.0, 1.0) + 1.0) / 2.0
+    return torch.round(unit * (bins - 1)).long()
+
+
+def _accel_distribution(out: PolicyOutput) -> Beta:
+    return Beta(out.accel[..., 0], out.accel[..., 1])
 
 
 def sample(out: PolicyOutput, deterministic: bool = False) -> dict[str, torch.Tensor]:
@@ -278,19 +314,24 @@ def sample(out: PolicyOutput, deterministic: bool = False) -> dict[str, torch.Te
 
     Args:
         out: ネットワークの出力。
-        deterministic: True なら、旋回率・加減速は分布の平均、射撃目標は最大の logit を選ぶ。
+        deterministic: True なら、旋回率と射撃目標は最大の logit、加減速は分布の平均を選ぶ。
 
     Returns:
-        ``motion`` (B, 機体, 2) の -1〜+1 と、``target`` (B, 機体) の射撃目標。
+        ``motion`` (B, 機体, 2) の -1〜+1 の [旋回率, 加減速]、``yaw`` (B, 機体) の旋回率の選択肢の
+        番号、``target`` (B, 機体) の射撃目標。
     """
-    motion_dist = _motion_distribution(out)
+    accel_dist = _accel_distribution(out)
     if deterministic:
-        unit = motion_dist.mean
+        yaw = out.yaw.argmax(dim=-1)
+        unit = accel_dist.mean
         target = out.target.argmax(dim=-1)
     else:
-        unit = motion_dist.sample()
+        yaw = Categorical(logits=out.yaw).sample()
+        unit = accel_dist.sample()
         target = Categorical(logits=out.target).sample()
-    return {"motion": unit * 2.0 - 1.0, "target": target}
+    yaw_value = yaw_values(out.yaw.shape[-1], out.yaw.device)[yaw]
+    motion = torch.stack([yaw_value, unit * 2.0 - 1.0], dim=-1)
+    return {"motion": motion, "yaw": yaw, "target": target}
 
 
 def log_prob(
@@ -298,19 +339,20 @@ def log_prob(
 ) -> torch.Tensor:
     """行動の log prob を、生存している機体の分だけ足す。
 
-    旋回率・加減速は 0〜1 の Beta 分布の値として計算する(-1〜+1 への写像の定数項は省く。
-    PPO の確率の比では打ち消し合う)。
+    旋回率は選択肢の番号(``yaw``)で、加減速は 0〜1 の Beta 分布の値として計算する(-1〜+1 への
+    写像の定数項は省く。PPO の確率の比では打ち消し合う)。
 
     Args:
         out: ネットワークの出力。
-        action: sample が返した形の行動。
+        action: sample が返した形の行動(``motion`` の加減速と ``yaw``、``target`` を使う)。
         fighter_valid: (B, 機体) の bool。観測の時点で生存していた機体。
 
     Returns:
         (B,) の log prob。
     """
-    unit = ((action["motion"] + 1.0) / 2.0).clamp(BETA_EPS, 1.0 - BETA_EPS)
-    per_fighter = _motion_distribution(out).log_prob(unit).sum(-1)
+    unit = ((action["motion"][..., 1] + 1.0) / 2.0).clamp(BETA_EPS, 1.0 - BETA_EPS)
+    per_fighter = _accel_distribution(out).log_prob(unit)
+    per_fighter = per_fighter + Categorical(logits=out.yaw).log_prob(action["yaw"])
     per_fighter = per_fighter + Categorical(logits=out.target).log_prob(action["target"])
     return (per_fighter * fighter_valid.to(per_fighter.dtype)).sum(-1)
 
@@ -325,6 +367,7 @@ def entropy(out: PolicyOutput, fighter_valid: torch.Tensor) -> torch.Tensor:
     Returns:
         (B,) の entropy。
     """
-    per_fighter = _motion_distribution(out).entropy().sum(-1)
+    per_fighter = _accel_distribution(out).entropy()
+    per_fighter = per_fighter + Categorical(logits=out.yaw).entropy()
     per_fighter = per_fighter + Categorical(logits=out.target).entropy()
     return (per_fighter * fighter_valid.to(per_fighter.dtype)).sum(-1)

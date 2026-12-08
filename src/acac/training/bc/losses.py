@@ -1,7 +1,6 @@
 """BC の損失と指標。
 
-- 旋回率: ラベルを ±``label_clip`` の内側に寄せて、Beta 分布の負の対数尤度を取る(±1 ちょうどは
-  Beta 分布の端で尤度が発散するため)。寄せる前のラベルとの誤差も指標で見る
+- 旋回率: ラベルを最も近い選択肢に丸め、交差エントロピーを取る
 - 加減速: 教師(BenchMark)は常に最大スロットルで、ラベルに情報がない。ラベルの代わりに、
   こちらで決めた目標の Beta 分布との KL(目標 || 出力)を取る。出力が目標より狭くなるのを強く罰する向き
 - 射撃目標: 合法 mask をかけた logit の交差エントロピー。撃った場面には ``fire_weight`` を掛けられる
@@ -15,7 +14,7 @@ import numpy as np
 import torch
 from torch.distributions import Beta, kl_divergence
 
-from ...models.network import PolicyOutput
+from ...models.network import PolicyOutput, yaw_index, yaw_values
 
 
 @dataclass
@@ -23,14 +22,12 @@ class LossConfig:
     """損失の設定。
 
     Attributes:
-        label_clip: 旋回率のラベルを寄せる範囲(-1〜+1 の指令で)。
         accel_target: 加減速の目標の Beta 分布の (α, β)(0〜1 の値で)。
         accel_weight: 加減速の KL の重み。
         target_weight: 射撃目標の交差エントロピーの重み。
         fire_weight: 撃った場面(ラベルが「撃たない」以外)の重み。
     """
 
-    label_clip: float = 0.98
     accel_target: tuple[float, float] = (3.0, 1.2)
     accel_weight: float = 1.0
     target_weight: float = 1.0
@@ -57,11 +54,11 @@ def bc_loss(out: PolicyOutput, labels: dict, config: LossConfig) -> tuple[torch.
         (損失, 項ごとの値)。項ごとの値は記録用で、勾配を持たない。
     """
     motion_valid = labels["motion_valid"]
-    yaw = labels["motion"][..., 0].clamp(-config.label_clip, config.label_clip)
-    yaw_dist = Beta(out.motion[..., 0, 0], out.motion[..., 0, 1])
-    yaw_nll = _masked_mean(-yaw_dist.log_prob((yaw + 1.0) / 2.0), motion_valid)
+    yaw = yaw_index(labels["motion"][..., 0], out.yaw.shape[-1])
+    yaw_log_probs = torch.log_softmax(out.yaw, dim=-1)
+    yaw_nll = _masked_mean(-yaw_log_probs.gather(-1, yaw.unsqueeze(-1)).squeeze(-1), motion_valid)
 
-    accel_dist = Beta(out.motion[..., 1, 0], out.motion[..., 1, 1])
+    accel_dist = Beta(out.accel[..., 0], out.accel[..., 1])
     a, b = config.accel_target
     target_dist = Beta(
         torch.full_like(accel_dist.concentration1, a), torch.full_like(accel_dist.concentration0, b)
@@ -108,11 +105,23 @@ class Metrics:
             legal_target: (B, 機体, 射撃目標) の合法 mask。
         """
         valid = labels["motion_valid"].float()
-        yaw_mean = Beta(out.motion[..., 0, 0], out.motion[..., 0, 1]).mean * 2.0 - 1.0
-        # 寄せる前の元のラベルとの誤差(寄せる近似の影響を見る)
-        self._add("yaw_mae", (yaw_mean - labels["motion"][..., 0]).abs(), valid)
+        bins = out.yaw.shape[-1]
+        values = yaw_values(bins, out.yaw.device)
+        label = labels["motion"][..., 0]
+        truth = yaw_index(label, bins)
+        best = out.yaw.argmax(-1)
+        # 丸める前の元のラベルとの誤差と、選択肢が一致した割合
+        self._add("yaw_mae", (values[best] - label).abs(), valid)
+        self._add("yaw_accuracy", (best == truth).float(), valid)
+        # 分布の形を教師と比べる: 抽選した旋回率が「左右いっぱい」「まっすぐ」になる割合
+        drawn = torch.distributions.Categorical(logits=out.yaw).sample()
+        center = (bins - 1) // 2
+        self._add("yaw_edge", ((drawn == 0) | (drawn == bins - 1)).float(), valid)
+        self._add("yaw_center", (drawn == center).float(), valid)
+        self._add("yaw_edge_label", ((truth == 0) | (truth == bins - 1)).float(), valid)
+        self._add("yaw_center_label", (truth == center).float(), valid)
 
-        accel = Beta(out.motion[..., 1, 0], out.motion[..., 1, 1])
+        accel = Beta(out.accel[..., 0], out.accel[..., 1])
         a, b = self.config.accel_target
         target = Beta(
             torch.full_like(accel.concentration1, a), torch.full_like(accel.concentration0, b)

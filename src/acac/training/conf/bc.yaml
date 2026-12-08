@@ -19,8 +19,9 @@ model:
   ffn_dim: 512
   encoder_layers: 3
   decoder_layers: 2
+  # 旋回率の選択肢の数(-1〜+1 を 0.1 刻み)
+  yaw_bins: 21
 loss:
-  label_clip: 0.98
   # 加減速の目標の Beta 分布(指令の平均 +0.43、減速の確率 約16%)
   accel_target: [3.0, 1.2]
   accel_weight: 1.0
