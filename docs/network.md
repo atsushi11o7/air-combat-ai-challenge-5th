@@ -19,7 +19,8 @@ flowchart TB
         mem["memory<br>(B, 53, 128)"]
         q["query 4個<br>自機 token の出力 → 線形層"]
         dec["Query Decoder ×2"]
-        motion["旋回率・加減速 head<br>Beta の (α, β) ×2<br>(B, 4, 2, 2)"]
+        yaw["旋回率 head<br>21択の logit<br>(B, 4, 21)"]
+        accel["加減速 head<br>Beta の (α, β)<br>(B, 4, 2)"]
         nofire["撃たない head<br>logit 1個"]
         pointer["ポインタ<br>query と航跡 token の内積 5個"]
         target["射撃目標 6択<br>legal_target で mask<br>(B, 4, 6)"]
@@ -36,7 +37,8 @@ flowchart TB
     enc --> mem
     mem -- "own の枠" --> q --> dec
     mem -- "cross-attention" --> dec
-    dec --> motion
+    dec --> yaw
+    dec --> accel
     dec --> nofire --> target
     dec --> pointer --> target
     mem -- "track の枠" --> pointer
@@ -88,7 +90,8 @@ head の重みは4機で共有する。初期配置で各機を置く順番は�
 
 | 出力 | 作り方 | 形 |
 |---|---|---|
-| 旋回率・加減速 | MLP で (α, β) を2組出す。softplus + 1 で1以上にする(分布の山を1つにする) | `motion` (B, 4, 2, 2) |
+| 旋回率 | MLP で -1〜+1 を 0.1 刻みにした21択の logit を出す(`yaw_bins`) | `yaw` (B, 4, 21) |
+| 加減速 | MLP で (α, β) を出す。softplus + 1 で1以上にする(分布の山を1つにする) | `accel` (B, 4, 2) |
 | 射撃目標 | 「撃たない」の logit(MLP)と、ポインタ5つを並べた6択。`legal_target` で選べない選択肢は -1e9 | `target` (B, 4, 6) |
 | 価値 | 下の Critic | `value` (B,)。特権情報を渡したときだけ |
 
@@ -100,12 +103,12 @@ head の重みは4機で共有する。初期配置で各機を置く順番は�
 
 | 関数 | 内容 |
 |---|---|
-| `sample(out)` | 旋回率・加減速は Beta 分布から 0〜1 を抽選し、-1〜+1 に写す。射撃目標は logit から抽選 |
-| `sample(out, deterministic=True)` | 旋回率・加減速は Beta 分布の平均、射撃目標は最大の logit |
-| `log_prob(out, action, fighter_valid)` | 旋回率・加減速・射撃目標を独立として足す。撃墜された機体の分は除く |
+| `sample(out)` | 旋回率と射撃目標は logit から抽選する。加減速は Beta 分布から 0〜1 を抽選し、-1〜+1 に写す。旋回率は選択肢の番号(`yaw`)と指令の値(`motion` の1列目)の両方を返す |
+| `sample(out, deterministic=True)` | 旋回率と射撃目標は最大の logit、加減速は Beta 分布の平均 |
+| `log_prob(out, action, fighter_valid)` | 旋回率(番号)・加減速・射撃目標を独立として足す。撃墜された機体の分は除く |
 | `entropy(out, fighter_valid)` | 同じく、生存している機体の分だけ足す |
 
-- log prob は 0〜1 の Beta 分布の値として計算する。-1〜+1 への写像による定数項は、PPO の確率の比で打ち消し合うので省く
+- 加減速の log prob は 0〜1 の Beta 分布の値として計算する。-1〜+1 への写像による定数項は、PPO の確率の比で打ち消し合うので省く
 - 連続分布の entropy は負にもなる
 - 提出時に抽選するか平均を使うかは、PPO の学習で比べて決める
 
