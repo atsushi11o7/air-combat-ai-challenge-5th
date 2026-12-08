@@ -12,7 +12,7 @@
 - 締切: 2026-12-18 23:59
 - 提出上限: 1日6件
 - 配布シミュレータ: `data/raw/simulator_dist/`(v1.2.0)
-- ルール・スコア・機体性能の概要は `docs/competition-overview.md`、シミュレータの構成と仕組み(パッケージ、プラグイン、Gym 環境としての入出力)は `docs/simulator-architecture.md`、エージェントの実装方法(Agent API、observables / commands、座標系、射撃、センサの実測値)は `docs/agent-implementation.md`、HandyRL による強化学習の仕組みは `docs/handyrl.md`、提出物の要件と組み立て方は `docs/submission.md`、強化学習の設計(構成、学習用の環境、観測・行動・ネットワーク)は `docs/rl-design.md`。空戦とシミュレータの用語は `docs/glossary.md`。オープン部門とはルールが異なるので混同しない
+- ルール・スコア・機体性能の概要は `docs/competition-overview.md`、シミュレータの構成と仕組み(パッケージ、プラグイン、Gym 環境としての入出力)は `docs/simulator-architecture.md`、エージェントの実装方法(Agent API、observables / commands、座標系、射撃、センサの実測値)は `docs/agent-implementation.md`、HandyRL による強化学習の仕組みは `docs/handyrl.md`、提出物の要件と組み立て方は `docs/submission.md`、強化学習の設計(構成、学習用の環境、観測・行動・ネットワーク)は `docs/rl-design.md`、ネットワークの構造は `docs/network.md`。空戦とシミュレータの用語は `docs/glossary.md`。オープン部門とはルールが異なるので混同しない
 
 ## 評価環境の制約(提出物が満たすべき条件)
 

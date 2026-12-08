@@ -9,6 +9,7 @@ docs/*
 !docs/submission.md
 !docs/rl-design.md
 !docs/glossary.md
+!docs/network.md
 tmp/
 .claude/skills/
 .claude/settings.local.json

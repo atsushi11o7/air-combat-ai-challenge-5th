@@ -212,24 +212,12 @@ Ruler の observables に含まれないので、自機の位置と公開され�
 
 ## ネットワーク
 
-`models/network.py`。Kaggriculture の方策・価値ネットワーク([構成図](https://github.com/atsushi11o7/kaggriculture/blob/main/docs/writeup_images/policy_network_architecture_portrait_ja.svg))を、このコンペに当てはめる。
+`models/network.py`。Kaggriculture の方策・価値ネットワークを、このコンペに当てはめる。構造の図と各部分の詳細は `docs/network.md`。
 
-| 部分 | Kaggriculture | このコンペ |
-|---|---|---|
-| 観測 token | 214個 + 学習する [CLS] | 上の表の token + 学習する [CLS] |
-| 共有の State Encoder | Pre-LN Transformer ×4(128次元、4ヘッド、FFN 512) | 同じ形 |
-| 並列 Actor | query token 35個(unit 25 + market 10)→ Query Decoder ×3(query どうしの self-attention、memory への cross-attention、FFN)→ 種類ごとの head | query token 4個(戦闘機1機に1つ)→ Query Decoder → 戦闘機の head |
-| 非対称 Critic | [CLS] + memory の平均 + 内部の状態の Encoder(2層)+ マクロ特徴の MLP → 価値 | [CLS] + memory の平均 + 内部の状態(敵の全機体、飛行中の全誘導弾など)の Encoder → 価値。提出物には入れない |
-| 実行時の逐次処理 | 植え付けの競合、在庫の更新などを逐次に解決 | 置かない(取り合う資源がない) |
-
-- head(出力)の重みは4機で共有する。Kaggriculture で unit head の重みを25の unit slot で共有したのと同じ形
-  - 初期配置で各機を置く順番は陣営ごとにランダムなので、「1番機」などに固有の役割はない。機体ごとに別の重みにしても得るものがなく、共有なら4機分の経験を1つの head で学べる
-  - 機体ごとの役割の違い(誰がどの敵を狙うかなど)は、Query Decoder の query どうしの attention で調整する
-  - query は、その機体の自機 token の出力から作る
-- 射撃目標は「撃たない」の logit と、query と航跡 token の内積(ポインタ)
-- 学習時に Agent の外側で内部の情報を使うことは認められている(運営回答 2026-11-04)
-- 規模の目安: 0.5〜2M パラメータ。提出時に CPU で3秒以内に収まるかで上限が決まる(自機 token に head を付けた簡易版の約67万パラメータで、CPU 1スレッド約1.2ms/ステップ)
-- 提出物の Policy は `policies/neural.py` の `NeuralPolicy`。観測をテンソルにする `collate` は学習側と共通
+- [CLS] + 観測 token 52個を Pre-LN Transformer ×3 の State Encoder に通し、各機の自機 token から作った query 4個を Query Decoder ×2 に通す
+- head の重みは4機で共有する。旋回率・加減速は Beta 分布、射撃目標は「撃たない」と航跡へのポインタの6択
+- Critic は特権情報を使い、学習時だけ使う。提出物には入れない
+- 規模は提出物に入る部分で約120万パラメータ。token と query が Kaggriculture よりずっと少ないので、層を減らした。BC の学習曲線を見て調整する
 
 ## 学習
 
@@ -238,6 +226,7 @@ Ruler の observables に含まれないので、自機の位置と公開され�
 - BenchMark の試合から教師データを作る
 - 行動のラベル: BenchMark は目標の方向・速度で指示するので、機体の実際の動き(次の1秒で何度曲がり、どれだけ加速したか)を、その速度での最大旋回率・最大加速度で割って、旋回率・加減速に換算する。学習時の処理なので、内部の情報を使ってよい
 - 観測: BenchMark が飛ばしている間も、TokenAgent と同じ観測を記録する必要がある。BenchMark の Agent クラス(C++ の `BasicAACRuleBasedAgent01`、S方式)を Python で継承して観測を作る方法を検討する(できるかは未確認)
+- 試合の得点も教師データに保存する。BC で Critic も事前に学習するかは、BC の学習のときに決める
 - 教師の行動が無効で別の行動に置き換わった場合は、その行動を教師として学習しない(Kaggriculture で、無効な行動を PASS として学習させ、PASS を過剰に選ぶようになった経験から)
 
 ### PPO
