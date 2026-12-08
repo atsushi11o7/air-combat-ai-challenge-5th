@@ -113,9 +113,19 @@ class Worker:
 
         manager = self.env.manager
         manager_config = copy.deepcopy(manager.getManagerConfig()())
-        manager_config["Loggers"] = (
-            {"BCRecorder": {"class": "BCRecorder", "config": {}}} if record else {}
-        )
+        # reset(seed=...) で渡した seed は、その後の再設定で設定の seed に上書きされる
+        # (SimulationManager の reset → reconfigure、初回は configure も)。設定にも対戦カードの seed を入れる
+        manager_config["seed"] = card["seed"]
+        # 設定の変更は JSON Merge Patch を重ねて予約されるので(requestReconfigure)、null で Logger を
+        # 消すことはできない。記録しない試合でも BCRecorder を置き、enabled で止める。
+        # Logger の有無で試合の展開が変わることがあるので(実測)、常に置く方が記録の有無で揃う
+        manager_config["Loggers"] = {
+            "BCRecorder": {"class": "BCRecorder", "config": {"enabled": record}}
+        }
+        # 使い回される既存のインスタンスは config を読み直さないので、直接書き換える
+        existing = self._logger()
+        if existing is not None:
+            existing.enabled = record
         for team, info in card["teams"].items():
             manager_config["AgentConfigDispatcher"][team + "Agents"] = info["Agent"]
             elements = manager_config["AssetConfigDispatcher"][team + "InitialState"]["elements"]
@@ -247,10 +257,14 @@ class Worker:
         Returns:
             ``reset`` で ``record=True`` にした試合なら BCRecorder、そうでなければ None。
         """
-        if not self.record:
-            return None
-        logger = self.env.manager.getLogger("BCRecorder")
-        return logger() if callable(logger) else logger
+        return self._logger() if self.record else None
+
+    def _logger(self):
+        for weak in self.env.manager.getLoggers():
+            logger = weak() if callable(weak) else weak
+            if logger is not None and logger.getName() == "BCRecorder":
+                return logger
+        return None
 
     def _fighters(self, team):
         from ASRCAISim1.core import Fighter

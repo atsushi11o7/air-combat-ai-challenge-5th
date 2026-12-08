@@ -94,14 +94,23 @@ class BCRecorder(Callback):
     """両陣営の観測と行動のラベルを記録する。
 
     Attributes:
+        enabled: 偽なら記録しない。最初は config の ``enabled``。
         samples: 陣営ごとの Sample の列。
     """
 
+    def initialize(self):
+        super().initialize()
+        # Logger は設定から消せないので(Worker._apply_card)、記録しない試合ではこれで止める。
+        # インスタンスは試合をまたいで使い回されるので、2試合目以降はワーカーが直接書き換える
+        self.enabled = bool(self.modelConfig().get("enabled", True))
+
     def onEpisodeBegin(self):
-        ruler = self.manager.getRuler()().observables()
         self.samples: dict[str, list[Sample]] = {}
         self.teams: dict[str, dict] = {}
         self.pending: dict[str, _Pending | None] = {}
+        if not self.enabled:
+            return
+        ruler = self.manager.getRuler()().observables()
         assets = {a().getFullName(): a() for a in self.manager.getAssets()}
         for team in self.manager.getTeams():
             entries = []

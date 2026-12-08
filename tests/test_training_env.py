@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 
 from acac.training.env.matchmaking import MatchMaker
@@ -57,3 +58,42 @@ def test_worker_returns_only_remote_observations(worker):
     assert worker.steps == 3
     with pytest.raises(KeyError):
         worker.step({})
+
+
+def _agent_random(worker):
+    # Agent の乱数は、試合の開始時にシミュレータ内部の乱数から作られる
+    agent = next(a() for a in worker.env.manager.getAgents() if "bmrandom" in a().getFullName())
+    return agent.randomGen()
+
+
+def test_internal_random_follows_card_seed(worker):
+    first = MatchMaker(0).make({"Blue": "benchmark_random", "Red": "token"})
+    # 初期配置などは同じにして、seed だけを変える
+    second = dict(first, seed=first["seed"] + 1)
+    values = []
+    for card in (first, second, first):
+        worker.reset(card, remote=["Red"])
+        values.append(_agent_random(worker))
+    # seed が違えば違う乱数になり、同じ seed なら同じ乱数になる
+    assert values[0] != values[1]
+    assert values[0] == values[2]
+
+
+def _step_once(worker, output):
+    action = {"motion": np.zeros((4, 2), dtype=np.float32), "target": np.zeros(4, dtype=int)}
+    return worker.step({name: action for name in output.obs})
+
+
+def test_recording_can_be_switched_on_same_worker(worker):
+    card = MatchMaker(1).make({"Blue": "benchmark_fixed", "Red": "token"})
+    recorded = []
+    for record in (True, False, True):
+        output = worker.reset(card, remote=["Red"], record=record)
+        _step_once(worker, output)
+        assert (worker.recorder() is not None) == record
+        # 記録しない試合でも Logger は残り、何も記録しない
+        logger = worker.env.manager.getLogger("BCRecorder")()
+        recorded.append(sum(len(v) for v in logger.samples.values()))
+    assert recorded[0] > 0
+    assert recorded[1] == 0
+    assert recorded[2] > 0
