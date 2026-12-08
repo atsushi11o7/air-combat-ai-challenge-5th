@@ -17,29 +17,7 @@ from BasicAgentUtility.util import TeamOrigin
 
 from ...agents import obs_spec as spec
 from ...agents.observer import TokenObserver
-
-
-@dataclass
-class Sample:
-    """ラベルを付けた1ステップ分の観測。
-
-    Attributes:
-        obs: ``obs_spec.observation_space()`` の形の観測。
-        time: 観測の時刻(秒)。
-        label_time: ラベルを取った時刻(秒)。``time`` の1秒後。
-        motion: (機体, 2) の旋回率・加減速のラベル(-1〜+1)。
-        motion_valid: (機体,) の bool。観測の時刻とラベルの時刻の両方で生存していた機体。
-        target: (機体,) の射撃目標のラベル。0 は撃たない、j は航跡の枠 j-1。
-        target_valid: (機体,) の bool。``motion_valid`` から、TokenAgent では出せない射撃を除いたもの。
-    """
-
-    obs: dict
-    time: float
-    label_time: float
-    motion: np.ndarray
-    motion_valid: np.ndarray
-    target: np.ndarray
-    target_valid: np.ndarray
+from .dataset import Sample
 
 
 @dataclass
