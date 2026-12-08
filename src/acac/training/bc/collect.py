@@ -88,7 +88,7 @@ def prepare(out_dir: Path, settings: dict[str, Any]) -> None:
         settings: 集め方の設定(``collection.json`` に保存する)。
 
     Raises:
-        ValueError: 保存先に、違う設定で集めたデータがある場合。
+        ValueError: 保存先に、違う設定で集めたデータがある場合や、試合数を減らそうとした場合。
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "collection.json"
@@ -99,6 +99,11 @@ def prepare(out_dir: Path, settings: dict[str, Any]) -> None:
         changed = sorted(k for k in keys - {"num_matches"} if previous.get(k) != settings.get(k))
         if changed:
             raise ValueError(f"{out_dir} は違う設定で集めたデータ: {changed}")
+        # 減らすと、設定の試合数より多いファイルが保存先に残る
+        if settings["num_matches"] < previous["num_matches"]:
+            raise ValueError(
+                f"試合数は減らせない: 前回 {previous['num_matches']}、今回 {settings['num_matches']}"
+            )
     path.write_text(json.dumps(settings, indent=2, ensure_ascii=False))
     # 前回の中断で残った一時ファイル。完了済みのファイルとは名前が違うので読まれないが、片付ける
     for tmp in out_dir.glob("*.tmp"):

@@ -149,14 +149,47 @@ def load_match(path: Path) -> MatchData:
         1試合分の教師データ。
 
     Raises:
-        ValueError: ファイル形式の版が違う場合。
+        ValueError: ファイル形式の版が違う場合や、中身が形式に合わない場合(``validate``)。
     """
     with np.load(path) as f:
+        if "meta" not in f.files:
+            raise ValueError("meta がない")
         meta = json.loads(str(f["meta"]))
         if meta.get("format_version") != FORMAT_VERSION:
             raise ValueError(f"形式の版が違う: {meta.get('format_version')}")
         arrays = {key: f[key] for key in f.files if key != "meta"}
-    return MatchData(arrays=arrays, meta=meta)
+    data = MatchData(arrays=arrays, meta=meta)
+    validate(data)
+    return data
+
+
+def validate(data: MatchData) -> None:
+    """中身がファイル形式に合っているかを確かめる。
+
+    Args:
+        data: 1試合分の教師データ。
+
+    Raises:
+        ValueError: 配列の過不足、形・型の違い、行数の食い違い、メタ情報の不足がある場合。
+    """
+    expected = _empty()
+    if set(data.arrays) != set(expected):
+        missing = sorted(set(expected) - set(data.arrays))
+        extra = sorted(set(data.arrays) - set(expected))
+        raise ValueError(f"配列が形式と違う: 不足 {missing}、余分 {extra}")
+    rows = len(data.arrays["time"])
+    for key, empty in expected.items():
+        array = data.arrays[key]
+        if array.dtype != empty.dtype or array.shape[1:] != empty.shape[1:]:
+            raise ValueError(f"{key} の形か型が違う: {array.shape} {array.dtype}")
+        if len(array) != rows:
+            raise ValueError(f"{key} の行数が違う: {len(array)} (time は {rows})")
+    for key in ("match_id", "teams", "players", "seed"):
+        if key not in data.meta:
+            raise ValueError(f"meta に {key} がない")
+    team = data.arrays["team"]
+    if len(team) and (team.min() < 0 or team.max() >= len(data.meta["teams"])):
+        raise ValueError("team が meta の陣営の範囲外")
 
 
 def build_match(

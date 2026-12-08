@@ -1,9 +1,10 @@
 import json
 
+import numpy as np
 import pytest
 
 from acac.training.bc.collect import PAIRINGS, collect, is_complete, make_cards, prepare
-from acac.training.bc.dataset import build_match, load_match, save_match
+from acac.training.bc.dataset import FORMAT_VERSION, build_match, load_match, save_match
 
 
 def _save(path, match):
@@ -19,6 +20,14 @@ def test_is_complete(tmp_path):
     # 別の試合 ID のファイルや、壊れたファイルは完了済みとしない
     assert not is_complete(path, "m000001")
     path.write_bytes(b"broken")
+    assert not is_complete(path, "m000000")
+
+
+def test_file_with_only_meta_is_not_complete(tmp_path):
+    path = tmp_path / "m000000.npz"
+    meta = {"format_version": FORMAT_VERSION, "match_id": "m000000"}
+    with open(path, "wb") as f:
+        np.savez_compressed(f, meta=np.array(json.dumps(meta)))
     assert not is_complete(path, "m000000")
 
 
@@ -39,6 +48,9 @@ def test_prepare_rejects_other_settings_and_cleans_tmp(tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
     with pytest.raises(ValueError):
         prepare(tmp_path, settings | {"seed": 1})
+    # 試合数は減らせない
+    with pytest.raises(ValueError):
+        prepare(tmp_path, settings | {"num_matches": 3})
 
 
 def test_collect_saves_matches_and_skips_completed(tmp_path):

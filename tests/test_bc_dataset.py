@@ -1,3 +1,4 @@
+import json
 import math
 
 import numpy as np
@@ -124,3 +125,36 @@ def test_recorded_match_round_trip(worker, tmp_path):
     # ラベルが有効な機体は、観測の時点で生存している
     assert not (arrays["motion_valid"] & ~arrays["fighter_valid"]).any()
     assert not (arrays["target_valid"] & ~arrays["motion_valid"]).any()
+
+
+def _resave(path, arrays, meta):
+    with open(path, "wb") as f:
+        np.savez_compressed(f, meta=np.array(json.dumps(meta)), **arrays)
+
+
+def test_file_with_only_meta_is_rejected(tmp_path):
+    path = tmp_path / "meta_only.npz"
+    data = build_match("m5", _card(), None, {"Blue": [_sample(0.0)]})
+    _resave(path, {}, {"format_version": dataset.FORMAT_VERSION, **data.meta})
+    with pytest.raises(ValueError):
+        load_match(path)
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        lambda a: a.update(time=a["time"][:1]),
+        lambda a: a.update(motion=a["motion"].astype(np.float64)),
+        lambda a: a.update(target=a["target"][:, :2]),
+        lambda a: a.update(team=np.array([0, 5])),
+    ],
+    ids=["rows", "dtype", "shape", "team"],
+)
+def test_inconsistent_arrays_are_rejected(tmp_path, corrupt):
+    data = build_match("m6", _card(), None, {"Blue": [_sample(0.0), _sample(1.0)]})
+    arrays = dict(data.arrays)
+    corrupt(arrays)
+    path = tmp_path / "bad.npz"
+    _resave(path, arrays, {"format_version": dataset.FORMAT_VERSION, **data.meta})
+    with pytest.raises(ValueError):
+        load_match(path)
