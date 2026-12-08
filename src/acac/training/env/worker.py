@@ -88,7 +88,10 @@ class Worker:
                     "Rewards": [],
                     "seed": 0,
                     "ViewerType": "None",
-                    "Loggers": {},
+                    # 最初の試合から BCRecorder を置く(_apply_card)
+                    "Loggers": {
+                        "BCRecorder": {"class": "BCRecorder", "config": {"enabled": False}}
+                    },
                     "AgentConfigDispatcher": {},
                 }
             },
@@ -99,6 +102,7 @@ class Worker:
         self.record = False
         self.record_to: str | None = None
         self.policies: dict[str, Any] = {}
+        self.warmed_up = False
 
     def _apply_card(self, card, record: bool):
         """対戦カードを環境の設定に反映する。
@@ -117,8 +121,8 @@ class Worker:
         # (SimulationManager の reset → reconfigure、初回は configure も)。設定にも対戦カードの seed を入れる
         manager_config["seed"] = card["seed"]
         # 設定の変更は JSON Merge Patch を重ねて予約されるので(requestReconfigure)、null で Logger を
-        # 消すことはできない。記録しない試合でも BCRecorder を置き、enabled で止める。
-        # Logger の有無で試合の展開が変わることがあるので(実測)、常に置く方が記録の有無で揃う
+        # 消すことはできない。そこで BCRecorder は常に置き、記録しない試合は enabled で止める。
+        # 記録の有無でシミュレータの構成が変わらないようにする意味もある
         manager_config["Loggers"] = {
             "BCRecorder": {"class": "BCRecorder", "config": {"enabled": record}}
         }
@@ -158,6 +162,13 @@ class Worker:
         self.record_to = record_to
         record = record or record_to is not None
         self.card, self.remote, self.record = card, set(remote), record
+        if not self.warmed_up:
+            # 新しいワーカーの最初の reset だけ、シミュレータ内部の乱数の進み方が違い、同じカードでも
+            # 2回目以降の reset と違う試合になる(センサの誤差など。実測)。記録せずに捨ての reset を
+            # 1回挟み、その後に本番の設定を当てる
+            self._apply_card(card, record=False)
+            self.env.reset(seed=card["seed"])
+            self.warmed_up = True
         self._apply_card(card, record)
         self.policies = {}
         for team, name in card["players"].items():
