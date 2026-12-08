@@ -1,0 +1,330 @@
+"""方策・価値ネットワーク。
+
+構成は docs/rl-design.md の「ネットワーク」。観測は agents/obs_spec の形を collate でテンソルにしたもの。
+Critic は学習時だけ使い、特権情報(シミュレータ内部の情報)の形は引数で受け取る。
+"""
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+import torch
+from torch import nn
+from torch.distributions import Beta, Categorical
+
+from ..agents import obs_spec as spec
+
+# 選べない射撃目標の logit。-inf だと softmax や entropy の計算で NaN になる
+ILLEGAL_LOGIT = -1e9
+# Beta 分布の log prob で、0 と 1 ちょうどの値を避ける幅
+BETA_EPS = 1e-6
+
+
+@dataclass
+class ModelConfig:
+    """ネットワークの大きさ。
+
+    Attributes:
+        d_model: token の次元。
+        num_heads: attention のヘッド数。
+        ffn_dim: FFN の中間の次元。
+        encoder_layers: State Encoder の層数。
+        decoder_layers: Query Decoder の層数。
+        critic_layers: 特権情報の Encoder の層数。
+        privileged_dims: 特権情報の種類ごとの特徴量の数。空なら Critic を作らない。
+    """
+
+    d_model: int = 128
+    num_heads: int = 4
+    ffn_dim: int = 512
+    encoder_layers: int = 3
+    decoder_layers: int = 2
+    critic_layers: int = 2
+    privileged_dims: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class PolicyOutput:
+    """ネットワークの出力。
+
+    Attributes:
+        motion: (B, 機体, 2, 2)。旋回率・加減速それぞれの Beta 分布の (α, β)。
+        target: (B, 機体, 射撃目標)。射撃目標の logit。選べない選択肢は ILLEGAL_LOGIT。
+        value: (B,)。陣営の価値。特権情報を渡したときだけ入る。
+    """
+
+    motion: torch.Tensor
+    target: torch.Tensor
+    value: torch.Tensor | None = None
+
+
+def collate(observations: list[dict], device: torch.device | str = "cpu") -> dict:
+    """観測のリストを、バッチの次元を付けたテンソルの辞書にする。
+
+    Args:
+        observations: TokenAgent.makeObs が返した観測のリスト。
+        device: テンソルを置くデバイス。
+
+    Returns:
+        観測と同じ構造で、各配列を (B, ...) のテンソルにしたもの。
+    """
+
+    def stack(arrays):
+        return torch.from_numpy(np.stack(arrays)).to(device)
+
+    return {
+        "tokens": {
+            name: stack([o["tokens"][name] for o in observations]) for name in spec.TOKEN_SPECS
+        },
+        "masks": {
+            name: stack([o["masks"][name] for o in observations]) for name in spec.TOKEN_SPECS
+        },
+        "legal_target": stack([o["legal_target"] for o in observations]),
+        "fighter_valid": stack([o["fighter_valid"] for o in observations]),
+    }
+
+
+class TokenEmbedding(nn.Module):
+    """token の種類ごとに線形層で埋め込み、種類の埋め込みを足して1列に並べる。
+
+    枠ごとの位置の埋め込みは付けない(枠の並び順に意味を持たせないため)。
+
+    Args:
+        dims: token の種類ごとの特徴量の数。この順に並べる。
+        d_model: 埋め込みの次元。
+    """
+
+    def __init__(self, dims: dict[str, int], d_model: int):
+        super().__init__()
+        self.names = list(dims)
+        self.linears = nn.ModuleDict({name: nn.Linear(dim, d_model) for name, dim in dims.items()})
+        self.types = nn.ParameterDict(
+            {name: nn.Parameter(torch.randn(d_model) * 0.02) for name in dims}
+        )
+
+    def forward(self, tokens: dict, masks: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        """埋め込む。
+
+        Args:
+            tokens: 種類ごとの (B, 枠, 特徴量)。
+            masks: 種類ごとの (B, 枠) の bool。
+
+        Returns:
+            (B, 枠の合計, d_model) の埋め込みと、(B, 枠の合計) の有効な枠の mask。
+        """
+        embedded = [self.linears[n](tokens[n].float()) + self.types[n] for n in self.names]
+        return torch.cat(embedded, dim=1), torch.cat([masks[n] for n in self.names], dim=1)
+
+
+def _encoder(config: ModelConfig, layers: int) -> nn.TransformerEncoder:
+    layer = nn.TransformerEncoderLayer(
+        config.d_model,
+        config.num_heads,
+        config.ffn_dim,
+        dropout=0.0,
+        batch_first=True,
+        norm_first=True,
+    )
+    # norm_first のときは nested tensor の高速化が使えない(使うと警告が出る)
+    return nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
+
+
+class DecoderLayer(nn.Module):
+    """Query Decoder の1層。query どうしの self-attention、memory への cross-attention、FFN。
+
+    Args:
+        config: ネットワークの大きさ。
+    """
+
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        d = config.d_model
+        self.norm_self = nn.LayerNorm(d)
+        self.self_attn = nn.MultiheadAttention(d, config.num_heads, batch_first=True)
+        self.norm_cross = nn.LayerNorm(d)
+        self.cross_attn = nn.MultiheadAttention(d, config.num_heads, batch_first=True)
+        self.norm_ffn = nn.LayerNorm(d)
+        self.ffn = nn.Sequential(
+            nn.Linear(d, config.ffn_dim), nn.GELU(), nn.Linear(config.ffn_dim, d)
+        )
+
+    def forward(self, query, query_pad, memory, memory_pad):
+        """1層分進める。
+
+        Args:
+            query: (B, 機体, d_model)。
+            query_pad: (B, 機体) の bool。True の query は他の query から参照されない。
+            memory: (B, 枠, d_model)。
+            memory_pad: (B, 枠) の bool。True の枠は参照されない。
+
+        Returns:
+            (B, 機体, d_model)。
+        """
+        x = self.norm_self(query)
+        query = query + self.self_attn(x, x, x, key_padding_mask=query_pad, need_weights=False)[0]
+        x = self.norm_cross(query)
+        query = (
+            query
+            + self.cross_attn(x, memory, memory, key_padding_mask=memory_pad, need_weights=False)[0]
+        )
+        return query + self.ffn(self.norm_ffn(query))
+
+
+def _mlp(d_in: int, d_hidden: int, d_out: int) -> nn.Sequential:
+    return nn.Sequential(nn.Linear(d_in, d_hidden), nn.GELU(), nn.Linear(d_hidden, d_out))
+
+
+def _masked_mean(x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    weight = valid.unsqueeze(-1).to(x.dtype)
+    return (x * weight).sum(1) / weight.sum(1).clamp(min=1.0)
+
+
+class PolicyNetwork(nn.Module):
+    """方策・価値ネットワーク。
+
+    Args:
+        config: ネットワークの大きさ。
+    """
+
+    def __init__(self, config: ModelConfig | None = None):
+        super().__init__()
+        self.config = config = config or ModelConfig()
+        d = config.d_model
+        self.embedding = TokenEmbedding({s.name: s.dim for s in spec.TOKENS}, d)
+        self.cls = nn.Parameter(torch.randn(1, 1, d) * 0.02)
+        self.encoder = _encoder(config, config.encoder_layers)
+        self.encoder_norm = nn.LayerNorm(d)
+
+        # [CLS] の後ろに obs_spec.TOKENS の順で並ぶので、own と track の位置を求めておく
+        offsets, start = {}, 1
+        for s in spec.TOKENS:
+            offsets[s.name] = slice(start, start + s.max_count)
+            start += s.max_count
+        self.own_slice, self.track_slice = offsets["own"], offsets["track"]
+
+        self.query_proj = nn.Linear(d, d)
+        self.decoder = nn.ModuleList(DecoderLayer(config) for _ in range(config.decoder_layers))
+        self.decoder_norm = nn.LayerNorm(d)
+
+        self.motion_head = _mlp(d, d, 4)
+        self.no_fire_head = _mlp(d, d, 1)
+        self.pointer_query = nn.Linear(d, d)
+        self.pointer_key = nn.Linear(d, d)
+
+        self.privileged_embedding = None
+        if config.privileged_dims:
+            self.privileged_embedding = TokenEmbedding(config.privileged_dims, d)
+            self.privileged_encoder = _encoder(config, config.critic_layers)
+            self.privileged_norm = nn.LayerNorm(d)
+            self.value_head = _mlp(3 * d, d, 1)
+
+    def forward(self, obs: dict, privileged: dict | None = None) -> PolicyOutput:
+        """観測から行動の分布のパラメータと価値を出す。
+
+        Args:
+            obs: collate した観測。
+            privileged: 特権情報。``tokens`` と ``masks`` を持ち、それぞれ種類ごとの
+                (B, 枠, 特徴量) と (B, 枠)。None なら価値を出さない。
+
+        Returns:
+            行動の分布のパラメータと価値。
+
+        Raises:
+            ValueError: Critic を作っていないのに特権情報を渡した場合。
+        """
+        x, valid = self.embedding(obs["tokens"], obs["masks"])
+        batch = x.shape[0]
+        x = torch.cat([self.cls.expand(batch, -1, -1), x], dim=1)
+        valid = torch.cat([valid.new_ones(batch, 1), valid], dim=1)
+        memory = self.encoder_norm(self.encoder(x, src_key_padding_mask=~valid))
+
+        fighter_valid = obs["fighter_valid"]
+        # 全機が撃墜されていると key が空になり NaN になるので、そのときは mask しない
+        query_pad = ~fighter_valid & fighter_valid.any(dim=1, keepdim=True)
+        query = self.query_proj(memory[:, self.own_slice])
+        for layer in self.decoder:
+            query = layer(query, query_pad, memory, ~valid)
+        query = self.decoder_norm(query)
+
+        # 混合精度でも、mask(-1e9 は float16 の範囲外)と分布の計算は float32 で行う
+        motion = nn.functional.softplus(self.motion_head(query).float()) + 1.0
+        motion = motion.view(batch, spec.NUM_FIGHTERS, 2, 2)
+
+        keys = self.pointer_key(memory[:, self.track_slice])
+        pointer = torch.einsum("bfd,btd->bft", self.pointer_query(query), keys)
+        pointer = pointer / math.sqrt(self.config.d_model)
+        target = torch.cat([self.no_fire_head(query), pointer], dim=-1).float()
+        target = torch.where(obs["legal_target"], target, torch.full_like(target, ILLEGAL_LOGIT))
+
+        value = None
+        if privileged is not None:
+            if self.privileged_embedding is None:
+                raise ValueError("privileged_dims を指定していないので Critic がない")
+            p, p_valid = self.privileged_embedding(privileged["tokens"], privileged["masks"])
+            p = self.privileged_norm(self.privileged_encoder(p, src_key_padding_mask=~p_valid))
+            features = torch.cat(
+                [memory[:, 0], _masked_mean(memory, valid), _masked_mean(p, p_valid)], dim=-1
+            )
+            value = self.value_head(features).squeeze(-1).float()
+        return PolicyOutput(motion=motion, target=target, value=value)
+
+
+def _motion_distribution(out: PolicyOutput) -> Beta:
+    return Beta(out.motion[..., 0], out.motion[..., 1])
+
+
+def sample(out: PolicyOutput, deterministic: bool = False) -> dict[str, torch.Tensor]:
+    """行動を選ぶ。
+
+    Args:
+        out: ネットワークの出力。
+        deterministic: True なら、旋回率・加減速は分布の平均、射撃目標は最大の logit を選ぶ。
+
+    Returns:
+        ``motion`` (B, 機体, 2) の -1〜+1 と、``target`` (B, 機体) の射撃目標。
+    """
+    motion_dist = _motion_distribution(out)
+    if deterministic:
+        unit = motion_dist.mean
+        target = out.target.argmax(dim=-1)
+    else:
+        unit = motion_dist.sample()
+        target = Categorical(logits=out.target).sample()
+    return {"motion": unit * 2.0 - 1.0, "target": target}
+
+
+def log_prob(
+    out: PolicyOutput, action: dict[str, torch.Tensor], fighter_valid: torch.Tensor
+) -> torch.Tensor:
+    """行動の log prob を、生存している機体の分だけ足す。
+
+    旋回率・加減速は 0〜1 の Beta 分布の値として計算する(-1〜+1 への写像の定数項は省く。
+    PPO の確率の比では打ち消し合う)。
+
+    Args:
+        out: ネットワークの出力。
+        action: sample が返した形の行動。
+        fighter_valid: (B, 機体) の bool。観測の時点で生存していた機体。
+
+    Returns:
+        (B,) の log prob。
+    """
+    unit = ((action["motion"] + 1.0) / 2.0).clamp(BETA_EPS, 1.0 - BETA_EPS)
+    per_fighter = _motion_distribution(out).log_prob(unit).sum(-1)
+    per_fighter = per_fighter + Categorical(logits=out.target).log_prob(action["target"])
+    return (per_fighter * fighter_valid.to(per_fighter.dtype)).sum(-1)
+
+
+def entropy(out: PolicyOutput, fighter_valid: torch.Tensor) -> torch.Tensor:
+    """行動の分布の entropy を、生存している機体の分だけ足す。
+
+    Args:
+        out: ネットワークの出力。
+        fighter_valid: (B, 機体) の bool。
+
+    Returns:
+        (B,) の entropy。
+    """
+    per_fighter = _motion_distribution(out).entropy().sum(-1)
+    per_fighter = per_fighter + Categorical(logits=out.target).entropy()
+    return (per_fighter * fighter_valid.to(per_fighter.dtype)).sum(-1)

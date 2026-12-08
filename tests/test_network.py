@@ -1,0 +1,170 @@
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from acac.agents import obs_spec as spec
+from acac.agents.tokens import Bearing, Escort, Fighter, Snapshot, Track, build_observation
+from acac.models.network import (
+    ILLEGAL_LOGIT,
+    ModelConfig,
+    PolicyNetwork,
+    collate,
+    entropy,
+    log_prob,
+    sample,
+)
+
+PRIVILEGED_DIMS = {"aircraft": 7, "missile": 5}
+
+
+@pytest.fixture(scope="module")
+def model():
+    torch.manual_seed(0)
+    return PolicyNetwork(ModelConfig(privileged_dims=PRIVILEGED_DIMS)).eval()
+
+
+def _fighter(x, launchable=True):
+    return Fighter(
+        alive=True, x=x, y=0.0, heading=0.0, speed=270.0, missiles=6, launchable=launchable
+    )
+
+
+def _observation(fighters=None, tracks=3, irst=6):
+    fighters = fighters or tuple(_fighter(-100_000.0 + i * 1000.0) for i in range(4))
+    return build_observation(
+        Snapshot(
+            time=300.0,
+            fighters=fighters,
+            escort=Escort(alive=True, x=-120_000.0, y=0.0, heading=math.pi / 2, speed=250.0),
+            tracks=tuple(
+                Track(
+                    x=20_000.0 * (i + 1),
+                    y=5_000.0 * i,
+                    heading=math.pi,
+                    speed=280.0,
+                    rnorm=(0.5 + i, 1.0, 1.5, 2.0),
+                )
+                for i in range(tracks)
+            ),  # fmt: skip
+            missiles=(),
+            mws=(),
+            irst=tuple(Bearing(i % 4, -100_000.0, 0.0, 0.1 * i, 0.0, 0.001) for i in range(irst)),
+            penalty_total=0.0,
+        )
+    )
+
+
+def _privileged(batch):
+    return {
+        "tokens": {name: torch.randn(batch, 10, dim) for name, dim in PRIVILEGED_DIMS.items()},
+        "masks": {name: torch.ones(batch, 10, dtype=torch.bool) for name in PRIVILEGED_DIMS},
+    }
+
+
+def _permute(obs, name, order):
+    permuted = {k: dict(v) if isinstance(v, dict) else v.copy() for k, v in obs.items()}
+    permuted["tokens"][name] = obs["tokens"][name][order]
+    permuted["masks"][name] = obs["masks"][name][order]
+    return permuted
+
+
+def test_output_shapes(model):
+    batch = collate([_observation(), _observation(tracks=0)])
+    out = model(batch, _privileged(2))
+    assert out.motion.shape == (2, spec.NUM_FIGHTERS, 2, 2)
+    assert out.target.shape == (2, spec.NUM_FIGHTERS, spec.NUM_TARGETS)
+    assert out.value.shape == (2,)
+    assert (out.motion >= 1.0).all()
+    assert model(batch).value is None
+
+
+def test_illegal_targets_are_masked(model):
+    fighters = (_fighter(0.0), _fighter(0.0, launchable=False), _fighter(0.0), _fighter(0.0))
+    obs = collate([_observation(fighters=fighters, tracks=2)])
+    target = model(obs).target[0]
+    legal = obs["legal_target"][0]
+    assert (target[~legal] == ILLEGAL_LOGIT).all()
+    assert (target[legal] > ILLEGAL_LOGIT).all()
+    actions = sample(model(obs))
+    assert legal[torch.arange(4), actions["target"][0]].all()
+
+
+def test_bearing_slot_order_does_not_change_output(model):
+    obs = _observation()
+    order = np.random.default_rng(0).permutation(spec.MAX_IRST)
+    first = model(collate([obs]))
+    second = model(collate([_permute(obs, "irst", order)]))
+    torch.testing.assert_close(first.motion, second.motion, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(first.target, second.target, atol=1e-4, rtol=1e-5)
+
+
+def test_track_slot_order_permutes_target_logits(model):
+    obs = _observation(tracks=5)
+    order = np.array([2, 0, 4, 1, 3])
+    swapped = _permute(obs, "track", order)
+    first = model(collate([obs])).target[0]
+    second = model(collate([swapped])).target[0]
+    # ポインタなので、航跡の枠を並べ替えると logit も同じように並べ替わる
+    torch.testing.assert_close(second[:, 1:], first[:, 1:][:, order], atol=1e-4, rtol=1e-5)
+    torch.testing.assert_close(second[:, 0], first[:, 0], atol=1e-4, rtol=1e-5)
+
+
+def test_dead_fighters_are_excluded_from_log_prob_and_entropy(model):
+    fighters = (Fighter(alive=False), *(_fighter(0.0) for _ in range(3)))
+    obs = collate([_observation(fighters=fighters)])
+    out = model(obs)
+    actions = sample(out)
+    other = {k: v.clone() for k, v in actions.items()}
+    other["motion"][0, 0] = -actions["motion"][0, 0]
+    valid = obs["fighter_valid"]
+    # 撃墜された機体の行動を変えても log prob は変わらない
+    torch.testing.assert_close(log_prob(out, actions, valid), log_prob(out, other, valid))
+    # 連続分布の entropy は負にもなるので、大小ではなく除いた機体の分だけ差があることを確かめる
+    all_valid = torch.ones_like(valid)
+    torch.testing.assert_close(entropy(out, valid), entropy(out, all_valid) - entropy(out, ~valid))
+
+
+def test_all_fighters_dead_gives_finite_output(model):
+    obs = collate([_observation(fighters=tuple(Fighter(alive=False) for _ in range(4)))])
+    out = model(obs, _privileged(1))
+    assert torch.isfinite(out.motion).all()
+    assert torch.isfinite(out.value).all()
+
+
+def test_privileged_input_does_not_change_actor_output(model):
+    # 提出時は特権情報がないので、Actor の出力は特権情報に依存してはいけない
+    obs = collate([_observation(), _observation(tracks=5)])
+    without = model(obs)
+    with_privileged = model(obs, _privileged(2))
+    torch.testing.assert_close(without.motion, with_privileged.motion, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(without.target, with_privileged.target, atol=0.0, rtol=0.0)
+
+
+def test_mixed_precision_outputs_float32(model):
+    obs = collate([_observation(fighters=(_fighter(0.0, launchable=False), *[_fighter(0.0)] * 3))])
+    with torch.autocast("cpu", dtype=torch.float16):
+        out = model(obs, _privileged(1))
+    for tensor in (out.motion, out.target, out.value):
+        assert tensor.dtype == torch.float32
+        assert torch.isfinite(tensor).all()
+    assert (out.target[~obs["legal_target"]] == ILLEGAL_LOGIT).all()
+
+
+def test_gradients_reach_all_parameters():
+    torch.manual_seed(0)
+    model = PolicyNetwork(ModelConfig(privileged_dims=PRIVILEGED_DIMS))
+    obs = collate([_observation(), _observation(tracks=5)])
+    out = model(obs, _privileged(2))
+    actions = sample(out)
+    loss = -log_prob(out, actions, obs["fighter_valid"]).mean() + out.value.pow(2).mean()
+    loss.backward()
+    missing = [n for n, p in model.named_parameters() if p.grad is None]
+    assert not missing
+
+
+def test_actor_size_is_about_one_million():
+    model = PolicyNetwork(ModelConfig())
+    count = sum(p.numel() for p in model.parameters())
+    assert 0.8e6 < count < 1.5e6
