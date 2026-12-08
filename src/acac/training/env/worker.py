@@ -70,6 +70,9 @@ class Worker:
         from ASRCAISim1.core import Factory
         from ASRCAISim1.GymManager import GymManager
 
+        from ..bc.recorder import BCRecorder
+
+        addPythonClass("Callback", "BCRecorder", BCRecorder)
         for player in PLAYERS.values():
             model = "Agent_" + player.model_id
             addPythonClass("Agent", model, player.agent_class())
@@ -92,20 +95,25 @@ class Worker:
         self.env = GymManager({"config": configs, "worker_index": 0, "vector_index": 0})
         self.card: dict[str, Any] | None = None
         self.remote: set[str] = set()
+        self.record = False
         self.policies: dict[str, Any] = {}
 
-    def _apply_card(self, card):
+    def _apply_card(self, card, record: bool):
         """対戦カードを環境の設定に反映する。
 
         src/fight.py の managerConfigReplacer / factoryConfigReplacer と同じ置き換えをする。
 
         Args:
             card: 対戦カード。
+            record: BC の教師データを記録するか。
         """
         from ASRCAISim1.core import nljson
 
         manager = self.env.manager
         manager_config = copy.deepcopy(manager.getManagerConfig()())
+        manager_config["Loggers"] = (
+            {"BCRecorder": {"class": "BCRecorder", "config": {}}} if record else {}
+        )
         for team, info in card["teams"].items():
             manager_config["AgentConfigDispatcher"][team + "Agents"] = info["Agent"]
             elements = manager_config["AssetConfigDispatcher"][team + "InitialState"]["elements"]
@@ -116,18 +124,19 @@ class Worker:
             factory_config.merge_patch(card["common"]["Factory"])
         self.env.requestReconfigure(manager_config, factory_config)
 
-    def reset(self, card: dict[str, Any], remote: list[str]) -> StepOutput:
+    def reset(self, card: dict[str, Any], remote: list[str], record: bool = False) -> StepOutput:
         """対戦カードの試合を始める。
 
         Args:
             card: 対戦カード。
             remote: Policy を学習側で動かす陣営の一覧。
+            record: BC の教師データを記録するか。記録は ``recorder()`` で読む。
 
         Returns:
             remote の陣営の最初の観測と、観測・行動の空間。
         """
-        self.card, self.remote = card, set(remote)
-        self._apply_card(card)
+        self.card, self.remote, self.record = card, set(remote), record
+        self._apply_card(card, record)
         self.policies = {}
         for team, name in card["players"].items():
             player = PLAYERS[name]
@@ -206,6 +215,20 @@ class Worker:
                     done=True,
                     result=self._result(),
                 )
+
+    def recorder(self):
+        """BC の教師データを記録している Callback を返す。
+
+        Callback は試合をまたいで使い回され、次の ``reset`` で記録が作り直される。記録は次の試合を
+        始める前に取り出す。
+
+        Returns:
+            ``reset`` で ``record=True`` にした試合なら BCRecorder、そうでなければ None。
+        """
+        if not self.record:
+            return None
+        logger = self.env.manager.getLogger("BCRecorder")
+        return logger() if callable(logger) else logger
 
     def _fighters(self, team):
         from ASRCAISim1.core import Fighter
