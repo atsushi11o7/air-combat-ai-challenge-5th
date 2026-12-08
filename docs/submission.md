@@ -72,22 +72,27 @@
 
 実装は `src/acac/` に置き、提出物の入口と設定は `submission/<名前>/` に置く。組み立てスクリプトが両者を1つのディレクトリにまとめて zip にする。
 
-いまは `submission/` に提出物がない(テスト提出したルールベースは削除した。コミット `7b40149` に残る)。RL のモデルの提出物を作るときに追加する。
+| 提出物 | 内容 |
+|---|---|
+| `submission/bc/` | ニューラルネットの Policy(`policies/standalone.py` の `NeuralStandalonePolicy`)。TokenAgent を M方式で使い、判断は1秒ごと。`args.json` の `deterministic` で、行動をサンプルで選ぶか(`false`)最大確率で選ぶか(`true`)を切り替える |
+
+テスト提出したルールベースは削除した(コミット `7b40149` に残る)。
 
 ```text
 submission/<名前>/                 data/interim/submissions/<名前>/
 ├── __init__.py   ─┐                ├── __init__.py
 ├── args.json      ├─ コピー ──→    ├── args.json
 └── config.json   ─┘                ├── config.json
-                                    └── acac/          ← src/acac/ の推論に使う部分
-src/acac/ ─────── 一部をコピー ──→
+                                    ├── acac/          ← src/acac/ の推論に使う部分
+src/acac/ ─────── 一部をコピー ──→  ├── model.pt       ← --model のチェックポイントから
+                                    └── model.json        ネットワークの設定と重みだけ取り出す
 ```
 
 ### 手順
 
 ```bash
 # 組み立て(data/interim/submissions/<名前>/ と <名前>.zip ができる)
-python -m acac.tools.build_submission <名前>
+python -m acac.tools.build_submission <名前> [--model <チェックポイント>]
 
 # 組み立てたもので BenchMark と対戦する(/workspace から実行)
 python data/raw/simulator_dist/validate.py --youth 1 \
@@ -99,7 +104,8 @@ python data/raw/simulator_dist/validate.py --youth 1 \
 
 ### 組み立てスクリプトがすること
 
-- `src/acac/` のうち、`BUNDLED_PATHS`(`__init__.py`、`agents/`、`policies/`)だけを同梱する。学習用のコードを提出物に入れないため
+- `src/acac/` のうち、`BUNDLED_PATHS`(`__init__.py`、`agents/`、`policies/`、`models/`)だけを同梱する。学習用のコードを提出物に入れないため
+- `--model` を指定すると、チェックポイントからネットワークの設定(`model_config`)と重み(`state_dict`)だけを取り出して `model.pt` に保存する。オプティマイザの状態などは入れない。どのチェックポイント・エポックから作ったか、組み立てたときのコミットを `model.json` に残す。入口の `__init__.py` は `model.pt` を `__file__` 基準で読む
 - 次を検査し、満たさなければ失敗する
   - `__init__.py` と `args.json` があり、`__init__.py` に4つの関数が定義されている
   - 同梱したコードに `import acac` / `from acac ...` の絶対 import がない
@@ -111,7 +117,7 @@ python data/raw/simulator_dist/validate.py --youth 1 \
 
 - 開発環境には `acac` がインストールされているので、絶対 import はローカルでは動いてしまい、評価環境でだけ失敗する。入口からは `from .acac...`、パッケージ内も相対 import で書く
 - `submission/<名前>/__init__.py` は組み立て後のディレクトリでしか import できない(`acac/` が隣にないため)
-- 学習済みの重みは gitignore の対象。組み立て時に提出物へ含める必要がある(重みの同梱は未実装)
+- 学習済みの重みは gitignore の対象なので、組み立て時に `--model` で同梱する。`model.json` のコミットと提出物の中身を一致させるため、コードの変更はコミットしてから組み立てる
 
 ## 投稿前の確認
 
