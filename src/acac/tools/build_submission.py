@@ -1,10 +1,11 @@
 """submission/<name>/ と acac の推論コードを、提出できるディレクトリと zip に組み立てる。
 
-使い方: python -m acac.tools.build_submission <name>
+使い方: python -m acac.tools.build_submission <name> [--model <チェックポイント>]
 """
 
 import argparse
 import ast
+import json
 import shutil
 import subprocess
 import sys
@@ -15,7 +16,10 @@ PACKAGE_DIR = REPO_ROOT / "src" / "acac"
 OUTPUT_ROOT = REPO_ROOT / "data" / "interim" / "submissions"
 
 # 学習用コードなどを提出物に入れないよう、同梱するものを列挙する
-BUNDLED_PATHS = ["__init__.py", "agents", "policies"]
+BUNDLED_PATHS = ["__init__.py", "agents", "policies", "models"]
+# 提出物の中の重みのファイル名(入口の __init__.py が読む)
+MODEL_FILE = "model.pt"
+MODEL_INFO_FILE = "model.json"
 REQUIRED_FUNCTIONS = {
     "getUserAgentClass",
     "getUserAgentModelConfig",
@@ -149,11 +153,39 @@ def run_smoke_test(output_dir: Path) -> None:
         raise ValueError(f"提出物を読み込めません:\n{result.stderr}")
 
 
-def build(name: str) -> Path:
+def export_model(checkpoint: Path, output_dir: Path) -> None:
+    """チェックポイントから推論に要るもの(ネットワークの大きさと重み)だけを書き出す。
+
+    optimizer や学習の設定は入れない。どのチェックポイントから作ったかは ``model.json`` に残す。
+
+    Args:
+        checkpoint: ``training.bc.train`` などが保存したチェックポイント。
+        output_dir: 組み立てた提出物のディレクトリ。
+    """
+    import torch
+
+    data = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    torch.save(
+        {"model_config": data["model_config"], "state_dict": data["state_dict"]},
+        output_dir / MODEL_FILE,
+    )
+    commit = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True
+    ).stdout.strip()
+    info = {
+        "checkpoint": str(checkpoint.resolve().relative_to(REPO_ROOT)),
+        "epoch": data.get("epoch"),
+        "built_at_commit": commit,
+    }
+    (output_dir / MODEL_INFO_FILE).write_text(json.dumps(info, indent=2, ensure_ascii=False))
+
+
+def build(name: str, model: Path | None = None) -> Path:
     """提出物を組み立て、検査して zip にする。
 
     Args:
         name: submission/ 配下のディレクトリ名。
+        model: 同梱するチェックポイント。None なら重みを入れない。
 
     Returns:
         作った zip のパス。
@@ -170,6 +202,8 @@ def build(name: str) -> Path:
         shutil.rmtree(output_dir)
     shutil.copytree(source_dir, output_dir, ignore=IGNORED)
     bundle_package(output_dir / "acac")
+    if model is not None:
+        export_model(Path(model), output_dir)
 
     check_required_files(output_dir)
     absolute_imports = find_absolute_acac_imports(output_dir)
@@ -189,7 +223,9 @@ def build(name: str) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("name", help="submission/ 配下のディレクトリ名")
-    zip_path = build(parser.parse_args().name)
+    parser.add_argument("--model", type=Path, default=None, help="同梱するチェックポイント")
+    args = parser.parse_args()
+    zip_path = build(args.name, args.model)
     print(f"{zip_path} ({zip_path.stat().st_size} bytes)")
 
 
