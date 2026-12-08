@@ -76,15 +76,18 @@ class VecEnv:
         self._conns[index].send(message)
         self._waiting[index] = True
 
-    def reset(self, index: int, card: dict[str, Any], remote: list[str]):
+    def reset(
+        self, index: int, card: dict[str, Any], remote: list[str], record_to: str | None = None
+    ):
         """ワーカーに試合の開始を送る。結果は receive で受け取る。
 
         Args:
             index: ワーカーの番号。
             card: 対戦カード。
             remote: Policy を学習側で動かす陣営の一覧。
+            record_to: 指定すると BC の教師データを記録し、試合の終了時にワーカーがこのパスに保存する。
         """
-        self._send(index, ("reset", card, remote))
+        self._send(index, ("reset", card, remote, record_to))
 
     def step(self, index: int, actions: dict[str, Any]):
         """ワーカーに行動を送る。結果は receive で受け取る。

@@ -9,6 +9,7 @@ import copy
 import os
 import traceback
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..paths import COMMON_DIR
@@ -96,6 +97,7 @@ class Worker:
         self.card: dict[str, Any] | None = None
         self.remote: set[str] = set()
         self.record = False
+        self.record_to: str | None = None
         self.policies: dict[str, Any] = {}
 
     def _apply_card(self, card, record: bool):
@@ -124,17 +126,27 @@ class Worker:
             factory_config.merge_patch(card["common"]["Factory"])
         self.env.requestReconfigure(manager_config, factory_config)
 
-    def reset(self, card: dict[str, Any], remote: list[str], record: bool = False) -> StepOutput:
+    def reset(
+        self,
+        card: dict[str, Any],
+        remote: list[str],
+        record: bool = False,
+        record_to: str | None = None,
+    ) -> StepOutput:
         """対戦カードの試合を始める。
 
         Args:
             card: 対戦カード。
             remote: Policy を学習側で動かす陣営の一覧。
             record: BC の教師データを記録するか。記録は ``recorder()`` で読む。
+            record_to: 指定すると記録し、試合の終了時にこのパスに保存する。試合 ID は
+                ``card["match_id"]``。
 
         Returns:
             remote の陣営の最初の観測と、観測・行動の空間。
         """
+        self.record_to = record_to
+        record = record or record_to is not None
         self.card, self.remote, self.record = card, set(remote), record
         self._apply_card(card, record)
         self.policies = {}
@@ -209,12 +221,22 @@ class Worker:
             self.dones = {k: terminated.get(k, False) or truncated.get(k, False) for k in self.obs}
             if terminated.get("__all__") or truncated.get("__all__"):
                 remote_obs = {k: o for k, o in self.obs.items() if team_of(k) in self.remote}
+                result = self._result()
+                if self.record_to is not None:
+                    self._save_record(result)
                 return StepOutput(
                     obs=remote_obs,
                     agent_done={k: True for k in remote_obs},
                     done=True,
-                    result=self._result(),
+                    result=result,
                 )
+
+    def _save_record(self, result: dict[str, Any]):
+        from ..bc.dataset import build_match, save_match
+
+        samples = self.recorder().samples
+        data = build_match(self.card["match_id"], self.card, result, samples)
+        save_match(Path(self.record_to), data)
 
     def recorder(self):
         """BC の教師データを記録している Callback を返す。
@@ -280,7 +302,7 @@ class Worker:
 def run_worker(conn):
     """子プロセスの入口。メッセージを受けて Worker を動かし、結果を返す。
 
-    受けるメッセージは ("reset", card, remote) / ("step", actions) / ("close",)。
+    受けるメッセージは ("reset", card, remote, record_to) / ("step", actions) / ("close",)。
     返すメッセージは ("ok", StepOutput) か ("error", traceback)。エラーの後は終了する。
 
     Args:
@@ -292,7 +314,7 @@ def run_worker(conn):
         message = conn.recv()
         try:
             if message[0] == "reset":
-                conn.send(("ok", worker.reset(message[1], message[2])))
+                conn.send(("ok", worker.reset(message[1], message[2], record_to=message[3])))
             elif message[0] == "step":
                 conn.send(("ok", worker.step(message[1])))
             elif message[0] == "close":
