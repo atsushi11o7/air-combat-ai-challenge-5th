@@ -225,13 +225,17 @@ class PolicyNetwork(nn.Module):
             self.privileged_norm = nn.LayerNorm(d)
             self.value_head = _mlp(3 * d, d, 1)
 
-    def forward(self, obs: dict, privileged: dict | None = None) -> PolicyOutput:
+    def forward(
+        self, obs: dict, privileged: dict | None = None, detach_value_input: bool = False
+    ) -> PolicyOutput:
         """観測から行動の分布のパラメータと価値を出す。
 
         Args:
             obs: collate した観測。
             privileged: 特権情報。``tokens`` と ``masks`` を持ち、それぞれ種類ごとの
                 (B, 枠, 特徴量) と (B, 枠)。None なら価値を出さない。
+            detach_value_input: True なら、価値の計算に使う State Encoder の出力を切り離す。
+                価値の損失の勾配が Actor と共有の Encoder に流れなくなる(価値のウォームアップ用)。
 
         Returns:
             行動の分布のパラメータと価値。
@@ -269,11 +273,35 @@ class PolicyNetwork(nn.Module):
                 raise ValueError("privileged_dims を指定していないので Critic がない")
             p, p_valid = self.privileged_embedding(privileged["tokens"], privileged["masks"])
             p = self.privileged_norm(self.privileged_encoder(p, src_key_padding_mask=~p_valid))
+            shared = memory.detach() if detach_value_input else memory
             features = torch.cat(
-                [memory[:, 0], _masked_mean(memory, valid), _masked_mean(p, p_valid)], dim=-1
+                [shared[:, 0], _masked_mean(shared, valid), _masked_mean(p, p_valid)], dim=-1
             )
             value = self.value_head(features).squeeze(-1).float()
         return PolicyOutput(yaw=yaw, accel=accel, target=target, value=value)
+
+
+def value_parameters(model: PolicyNetwork) -> list[nn.Parameter]:
+    """Critic だけが使うパラメータ(特権情報の Encoder と価値の head)。
+
+    Args:
+        model: Critic を持つネットワーク。
+
+    Returns:
+        パラメータのリスト。
+
+    Raises:
+        ValueError: Critic を作っていない場合。
+    """
+    if model.privileged_embedding is None:
+        raise ValueError("privileged_dims を指定していないので Critic がない")
+    modules = [
+        model.privileged_embedding,
+        model.privileged_encoder,
+        model.privileged_norm,
+        model.value_head,
+    ]
+    return [p for m in modules for p in m.parameters()]
 
 
 def yaw_values(bins: int, device=None) -> torch.Tensor:
