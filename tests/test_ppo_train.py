@@ -144,7 +144,7 @@ def test_training_loop_warms_up_resumes_and_evaluates(tmp_path):
     assert set(result["eval"]) == {"anchor"}
     assert result["promoted"]
     state = torch.load(out_dir / "last.pt", weights_only=False)
-    assert state["best"] == {"path": str(out_dir / "best.pt"), "update": 2}
+    assert state["best"] == {"path": str(out_dir / "best-u00002.pt"), "update": 2}
     best = NeuralPolicy.load(out_dir / "best.pt", "cpu")
     for name, param in state["state_dict"].items():
         torch.testing.assert_close(best.model.state_dict()[name], param)

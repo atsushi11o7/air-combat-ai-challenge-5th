@@ -8,6 +8,7 @@
 
 import copy
 import json
+import logging
 import subprocess
 import time
 from collections import defaultdict
@@ -21,6 +22,7 @@ import torch
 from ...evaluation.arena import Entrant, run_matches, summarize
 from ...models.network import ModelConfig, PolicyNetwork, value_parameters
 from ...policies.neural import NeuralPolicy
+from ..checkpoint import save_checkpoint
 from ..env.privileged import PRIVILEGED_DIMS
 from ..env.vec_env import VecEnv
 from ..paths import INTERIM_DIR, REPO_ROOT
@@ -216,6 +218,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     update = 0
     best = {"path": str(init), "update": None}
 
+    generator = torch.Generator().manual_seed(config["seed"])
     if resume:
         state = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
         model.load_state_dict(state["state_dict"])
@@ -223,6 +226,8 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
         critic_optimizer.load_state_dict(state["critic_optimizer"])
         league.load_state_dict(state["league"])
         rng.bit_generator.state = state["rng"]
+        if "minibatch_rng" in state:
+            generator.set_state(state["minibatch_rng"])
         update, best = state["update"], state["best"]
         log(f"再開: 更新 {update} 回目から、best は {best['path']}")
     else:
@@ -236,12 +241,16 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     )
 
     learner = Learner(model, device)
-    generator = torch.Generator().manual_seed(config["seed"])
+    if resume:
+        if "torch_rng" in state:
+            torch.set_rng_state(state["torch_rng"])
+        if device.type == "cuda" and state.get("cuda_rng") is not None:
+            torch.cuda.set_rng_state(state["cuda_rng"], device)
     shaping = config["shaping"]
     result: dict[str, Any] = {}
     with VecEnv(config["num_workers"]) as env:
         while update < config["updates"]:
-            start = time.time()
+            start = time.perf_counter()
             weight = shaping_weight(shaping["weight"], shaping.get("decay_updates"), update)
             opponents = league.opponents(config["matches_per_update"], rng)
             collected = collect(
@@ -252,10 +261,11 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 shaping_weight=weight,
                 log=_quiet,
             )
-            collect_seconds = time.time() - start
+            collect_end = time.perf_counter()
             batch, dropped = build_batch(
                 collected.trajectories, config["gamma"], config["lam"], device
             )
+            batch_end = time.perf_counter()
             warming = update < config["warmup"]["updates"]
             if warming:
                 metrics = value_warmup(
@@ -265,6 +275,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 metrics = ppo_update(
                     model, optimizer, batch, loss_config, update_config, reference, generator
                 )
+            update_end = time.perf_counter()
             update += 1
             result = {
                 "update": update,
@@ -278,16 +289,21 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 "value_rmse": float((batch.returns - batch.old_values).pow(2).mean().sqrt()),
                 **_collect_metrics(collected),
                 **metrics,
-                "collect_seconds": collect_seconds,
-                "update_seconds": time.time() - start - collect_seconds,
+                "collect_seconds": collect_end - start,
+                "batch_seconds": batch_end - collect_end,
+                "update_seconds": update_end - batch_end,
             }
             del batch
 
+            save_start = time.perf_counter()
             if update % config["snapshot_every"] == 0:
                 path = out_dir / "pool" / f"u{update:05d}.pt"
-                torch.save(_snapshot(model, update), path)
+                save_checkpoint(_snapshot(model, update), path)
                 league.add(str(path))
 
+            save_seconds = time.perf_counter() - save_start
+            eval_start = time.perf_counter()
+            promoted_snapshot = None
             if update % config["eval"]["every"] == 0:
                 targets = {"best": best_entrant, ANCHOR: anchor}
                 if best_entrant is anchor:
@@ -304,8 +320,9 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                     and scores[ANCHOR] >= config["eval"]["promote_vs_anchor"]
                 )
                 if promoted:
-                    torch.save(_snapshot(model, update, eval=summaries), out_dir / "best.pt")
-                    best = {"path": str(out_dir / "best.pt"), "update": update}
+                    promoted_snapshot = _snapshot(model, update, eval=summaries)
+                    path = out_dir / f"best-u{update:05d}.pt"
+                    best = {"path": str(path), "update": update}
                     best_entrant = _frozen(model, "best", device)
                 result["eval"] = {name: s for name, s in summaries.items()}
                 result["promoted"] = promoted
@@ -315,7 +332,11 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                     + (" → best に昇格" if promoted else "")
                 )
 
-            torch.save(
+            save_start = time.perf_counter()
+            result["eval_seconds"] = save_start - eval_start if "eval" in result else 0.0
+            if promoted_snapshot is not None:
+                save_checkpoint(promoted_snapshot, Path(best["path"]))
+            save_checkpoint(
                 _snapshot(
                     model,
                     update,
@@ -323,11 +344,19 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                     critic_optimizer=critic_optimizer.state_dict(),
                     league=league.state_dict(),
                     rng=rng.bit_generator.state,
+                    minibatch_rng=generator.get_state(),
+                    torch_rng=torch.get_rng_state(),
+                    cuda_rng=torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
                     best=best,
                     config=config,
                 ),
                 out_dir / "last.pt",
             )
+            if promoted_snapshot is not None:
+                save_checkpoint(promoted_snapshot, out_dir / "best.pt")
+            end = time.perf_counter()
+            result["save_seconds"] = save_seconds + end - save_start
+            result["total_seconds"] = end - start
             with open(out_dir / "metrics.jsonl", "a") as f:
                 f.write(json.dumps(result, ensure_ascii=False) + "\n")
             log(_format(result))
@@ -346,7 +375,11 @@ def _format(r: dict[str, Any]) -> str:
     )
     if r["phase"] == "ppo":
         text += f" KL {r['approx_kl']:.4f} clip {r['clip_fraction']:.2f} ent {r['entropy']:.2f}"
-    return text + f"(集める {r['collect_seconds']:.0f}秒 更新 {r['update_seconds']:.0f}秒)"
+    return (
+        text + f"(収集 {r['collect_seconds']:.0f}秒 バッチ {r['batch_seconds']:.0f}秒 "
+        f"更新 {r['update_seconds']:.0f}秒 評価 {r['eval_seconds']:.0f}秒 "
+        f"保存 {r['save_seconds']:.0f}秒 合計 {r['total_seconds']:.0f}秒)"
+    )
 
 
 def main():
@@ -360,7 +393,9 @@ def main():
         from hydra.core.hydra_config import HydraConfig
 
         config = OmegaConf.to_container(cfg, resolve=True)
-        run(config, Path(HydraConfig.get().runtime.output_dir))
+        run(
+            config, Path(HydraConfig.get().runtime.output_dir), log=logging.getLogger(__name__).info
+        )
 
     _main()
 
