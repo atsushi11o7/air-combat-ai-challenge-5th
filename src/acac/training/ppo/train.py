@@ -1,0 +1,357 @@
+"""PPO の学習ループ。BC のモデルから始め、試合を集めて更新することを繰り返す。
+
+    python -m acac.training.ppo.train name=<名前> [key=value ...]
+    python -m acac.training.ppo.train name=<名前> resume=<実行ディレクトリ>
+
+構成は docs/rl-design.md の「PPO」。設定は conf/ppo.yaml。
+"""
+
+import copy
+import json
+import subprocess
+import time
+from collections import defaultdict
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from ...evaluation.arena import Entrant, run_matches, summarize
+from ...models.network import ModelConfig, PolicyNetwork, value_parameters
+from ...policies.neural import NeuralPolicy
+from ..env.privileged import PRIVILEGED_DIMS
+from ..env.vec_env import VecEnv
+from ..paths import INTERIM_DIR, REPO_ROOT
+from .buffer import Batch, build_batch
+from .league import League, LeagueConfig
+from .losses import LossConfig
+from .rollout import SELF_PLAY, Learner, collect
+from .update import UpdateConfig, ppo_update, value_warmup
+
+ANCHOR = "anchor"
+POOL = "pool"
+
+
+def shaping_weight(initial: float, decay_updates: int, update: int) -> float:
+    """途中の報酬の重み。initial から decay_updates 回の更新で直線的に0にする。
+
+    Args:
+        initial: 最初の重み。
+        decay_updates: 0になるまでの更新の回数。0以下なら最初から0。
+        update: これまでの更新の回数。
+
+    Returns:
+        重み。
+    """
+    if decay_updates <= 0:
+        return 0.0
+    return initial * max(0.0, 1.0 - update / decay_updates)
+
+
+def explained_variance(batch: Batch) -> float:
+    """価値の推定が収益の分散をどれだけ説明しているか(1 が完全、0 以下は平均値以下)。"""
+    var = batch.returns.var()
+    if var <= 0:
+        return float("nan")
+    return float(1.0 - (batch.returns - batch.old_values).var() / var)
+
+
+def _git_commit() -> str:
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=REPO_ROOT, capture_output=True, text=True
+        ).stdout.strip()
+
+    commit = git("rev-parse", "--short", "HEAD")
+    return commit + ("-dirty" if git("status", "--porcelain", "--untracked-files=no") else "")
+
+
+def load_initial_model(path: Path, device: torch.device) -> tuple[PolicyNetwork, dict]:
+    """BC のチェックポイントから、Critic を足したネットワークを作る。
+
+    Args:
+        path: BC のチェックポイント。
+        device: 置くデバイス。
+
+    Returns:
+        ネットワークと、BC の重み(L2 の罰の基準。Critic のパラメータは含まない)。
+
+    Raises:
+        ValueError: BC の重みに Actor の一部が欠けている場合。
+    """
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    config = ModelConfig(**{**checkpoint["model_config"], "privileged_dims": PRIVILEGED_DIMS})
+    model = PolicyNetwork(config)
+    missing, unexpected = model.load_state_dict(checkpoint["state_dict"], strict=False)
+    critic = {
+        n for n, p in model.named_parameters() if any(p is q for q in value_parameters(model))
+    }
+    if unexpected or set(missing) - critic:
+        raise ValueError(f"BC の重みが合わない: 欠け {missing}、余り {unexpected}")
+    model.to(device)
+    reference = {
+        n: p.detach().clone() for n, p in model.named_parameters() if n in checkpoint["state_dict"]
+    }
+    return model, reference
+
+
+def _snapshot(model: PolicyNetwork, update: int, **extra) -> dict[str, Any]:
+    # NeuralPolicy.load と build_submission --model がそのまま読める形
+    return {
+        "model_config": asdict(model.config),
+        "state_dict": model.state_dict(),
+        "update": update,
+        **extra,
+    }
+
+
+def _frozen(model: PolicyNetwork, label: str, device) -> Entrant:
+    return Entrant("token", label, NeuralPolicy(copy.deepcopy(model), device))
+
+
+def _opponent_kind(label: str) -> str:
+    if label == SELF_PLAY:
+        return SELF_PLAY
+    return ANCHOR if label == ANCHOR else POOL
+
+
+def _collect_metrics(collected) -> dict[str, float]:
+    """試合の結果を、相手の種類ごとの得点と、撃墜・被撃墜の数にまとめる。"""
+    metrics: dict[str, float] = {}
+    by_kind = defaultdict(list)
+    for result in collected.results:
+        by_kind[_opponent_kind(result["opponent"])].append(result["scores"][result["side"]])
+    for kind, scores in by_kind.items():
+        metrics[f"matches_{kind}"] = len(scores)
+        if kind != SELF_PLAY:
+            metrics[f"score_{kind}"] = float(np.mean(scores))
+    trajectories = collected.trajectories
+    metrics["kills_per_match"] = float(np.mean([t.kills for t in trajectories]))
+    metrics["losses_per_match"] = float(np.mean([t.losses for t in trajectories]))
+    metrics["steps_per_match"] = float(np.mean([len(t) for t in trajectories]))
+    metrics["elapsed_per_match"] = float(np.mean([r["elapsed"] for r in collected.results]))
+    metrics["failures"] = collected.failures
+    return metrics
+
+
+def evaluate(
+    env: VecEnv,
+    model: PolicyNetwork,
+    opponents: dict[str, Entrant | str],
+    num_matches: int,
+    seed: int,
+    device,
+) -> dict[str, dict[str, Any]]:
+    """今のモデルを相手ごとに戦わせて集計する。カードは毎回同じ seed で作る(評価どうしを比べるため)。
+
+    Args:
+        env: ワーカー。
+        model: 今のモデル。
+        opponents: 名前ごとの相手。
+        num_matches: 相手ごとの試合数。
+        seed: 対戦カードの seed。
+        device: 推論のデバイス。
+
+    Returns:
+        相手の名前ごとの集計(arena.summarize の形)。
+    """
+    player = _frozen(model, "current", device)
+    return {
+        name: summarize(
+            run_matches(player, opponent, num_matches, env.num_workers, seed, log=_quiet, env=env)
+        )
+        for name, opponent in opponents.items()
+    }
+
+
+def _quiet(_message: str):
+    pass
+
+
+def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
+    """PPO の学習を行う。
+
+    Args:
+        config: ``conf/ppo.yaml`` と同じ形の設定(hydra の部分を除く)。
+        out_dir: 出力先。``config["resume"]`` を指定したときは、そのディレクトリに続きを書く。
+        log: 途中経過を出す関数。
+
+    Returns:
+        最後の更新の指標。
+    """
+    resume = config.get("resume")
+    out_dir = Path(resume) if resume else Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "pool").mkdir(exist_ok=True)
+    device = torch.device(config["device"])
+    torch.manual_seed(config["seed"])
+
+    init = Path(config["init"])
+    model, reference = load_initial_model(init, device)
+    loss_config = LossConfig(**config["loss"])
+    update_config = UpdateConfig(**config["update"])
+    critic_update_config = UpdateConfig(**{**config["update"], **config["warmup"]["update"]})
+    optimizer = torch.optim.Adam(model.parameters(), lr=config["lr"])
+    critic_optimizer = torch.optim.Adam(value_parameters(model), lr=config["warmup"]["lr"])
+    anchor = Entrant("token", ANCHOR, NeuralPolicy.load(init, device))
+    league = League(
+        LeagueConfig(**config["league"]),
+        anchor,
+        lambda path: Entrant("token", f"{POOL}:{Path(path).stem}", NeuralPolicy.load(path, device)),
+    )
+    rng = np.random.default_rng(config["seed"])
+    update = 0
+    best = {"path": str(init), "update": None}
+
+    if resume:
+        state = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
+        model.load_state_dict(state["state_dict"])
+        optimizer.load_state_dict(state["optimizer"])
+        critic_optimizer.load_state_dict(state["critic_optimizer"])
+        league.load_state_dict(state["league"])
+        rng.bit_generator.state = state["rng"]
+        update, best = state["update"], state["best"]
+        log(f"再開: 更新 {update} 回目から、best は {best['path']}")
+    else:
+        (out_dir / "config.json").write_text(json.dumps(config, indent=2, ensure_ascii=False))
+    with open(out_dir / "commit.txt", "a") as f:
+        f.write(f"update {update}: {_git_commit()}\n")
+    best_entrant = (
+        anchor
+        if best["update"] is None
+        else Entrant("token", "best", NeuralPolicy.load(Path(best["path"]), device))
+    )
+
+    learner = Learner(model, device)
+    generator = torch.Generator().manual_seed(config["seed"])
+    shaping = config["shaping"]
+    result: dict[str, Any] = {}
+    with VecEnv(config["num_workers"]) as env:
+        while update < config["updates"]:
+            start = time.time()
+            weight = shaping_weight(shaping["initial"], shaping["decay_updates"], update)
+            opponents = league.opponents(config["matches_per_update"], rng)
+            collected = collect(
+                env,
+                learner,
+                opponents,
+                seed=config["seed"] * 1_000_003 + update,
+                shaping_weight=weight,
+                log=_quiet,
+            )
+            collect_seconds = time.time() - start
+            batch, dropped = build_batch(
+                collected.trajectories, config["gamma"], config["lam"], device
+            )
+            warming = update < config["warmup"]["updates"]
+            if warming:
+                metrics = value_warmup(
+                    model, critic_optimizer, batch, critic_update_config, generator
+                )
+            else:
+                metrics = ppo_update(
+                    model, optimizer, batch, loss_config, update_config, reference, generator
+                )
+            update += 1
+            result = {
+                "update": update,
+                "phase": "warmup" if warming else "ppo",
+                "shaping_weight": weight,
+                "samples": len(batch),
+                "dropped": dropped,
+                "explained_variance": explained_variance(batch),
+                # EV は目標の分散が小さいと振れやすいので、目標の広がりと予測誤差も残す
+                "return_std": float(batch.returns.std()),
+                "value_rmse": float((batch.returns - batch.old_values).pow(2).mean().sqrt()),
+                **_collect_metrics(collected),
+                **metrics,
+                "collect_seconds": collect_seconds,
+                "update_seconds": time.time() - start - collect_seconds,
+            }
+            del batch
+
+            if update % config["snapshot_every"] == 0:
+                path = out_dir / "pool" / f"u{update:05d}.pt"
+                torch.save(_snapshot(model, update), path)
+                league.add(str(path))
+
+            if update % config["eval"]["every"] == 0:
+                targets = {"best": best_entrant, ANCHOR: anchor}
+                if best_entrant is anchor:
+                    targets.pop("best")
+                for name in config["eval"]["benchmarks"]:
+                    targets[name] = name
+                summaries = evaluate(
+                    env, model, targets, config["eval"]["matches"], config["eval"]["seed"], device
+                )
+                scores = {name: s["mean_score"] for name, s in summaries.items()}
+                vs_best = scores.get("best", scores[ANCHOR])
+                promoted = (
+                    vs_best >= config["eval"]["promote_vs_best"]
+                    and scores[ANCHOR] >= config["eval"]["promote_vs_anchor"]
+                )
+                if promoted:
+                    torch.save(_snapshot(model, update, eval=summaries), out_dir / "best.pt")
+                    best = {"path": str(out_dir / "best.pt"), "update": update}
+                    best_entrant = _frozen(model, "best", device)
+                result["eval"] = {name: s for name, s in summaries.items()}
+                result["promoted"] = promoted
+                log(
+                    f"[評価 {update}] "
+                    + " ".join(f"{n} {s:.3f}" for n, s in scores.items())
+                    + (" → best に昇格" if promoted else "")
+                )
+
+            torch.save(
+                _snapshot(
+                    model,
+                    update,
+                    optimizer=optimizer.state_dict(),
+                    critic_optimizer=critic_optimizer.state_dict(),
+                    league=league.state_dict(),
+                    rng=rng.bit_generator.state,
+                    best=best,
+                    config=config,
+                ),
+                out_dir / "last.pt",
+            )
+            with open(out_dir / "metrics.jsonl", "a") as f:
+                f.write(json.dumps(result, ensure_ascii=False) + "\n")
+            log(_format(result))
+    return result
+
+
+def _format(r: dict[str, Any]) -> str:
+    scores = " ".join(
+        f"{k[len('score_') :]} {v:.3f}" for k, v in r.items() if k.startswith("score_")
+    )
+    text = (
+        f"[{r['update']}] {r['phase']} {r['samples']} 件 {scores} "
+        f"撃墜 {r['kills_per_match']:.2f} 被撃墜 {r['losses_per_match']:.2f} "
+        f"価値 {r['value_loss']:.4f} EV {r['explained_variance']:.2f}"
+    )
+    if r["phase"] == "ppo":
+        text += f" KL {r['approx_kl']:.4f} clip {r['clip_fraction']:.2f} ent {r['entropy']:.2f}"
+    return text + f"(集める {r['collect_seconds']:.0f}秒 更新 {r['update_seconds']:.0f}秒)"
+
+
+def main():
+    import hydra
+    from omegaconf import OmegaConf
+
+    OmegaConf.register_new_resolver("acac_interim", lambda: str(INTERIM_DIR), replace=True)
+
+    @hydra.main(config_path="../conf", config_name="ppo", version_base="1.3")
+    def _main(cfg):
+        from hydra.core.hydra_config import HydraConfig
+
+        config = OmegaConf.to_container(cfg, resolve=True)
+        run(config, Path(HydraConfig.get().runtime.output_dir))
+
+    _main()
+
+
+if __name__ == "__main__":
+    main()

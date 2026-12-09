@@ -1,0 +1,56 @@
+# PPO の学習の設定。python -m acac.training.ppo.train name=<名前> で、値は key=value で上書きできる
+# 続きから再開するときは resume=<実行ディレクトリ>(その中の last.pt から再開し、同じ場所に書く)
+name: debug
+resume: null
+# 初期値にする BC のチェックポイント(anchor にもする)
+init: ${acac_interim:}/bc/yaw21_w10/20261209-033040/best.pt
+seed: 0
+device: cuda
+num_workers: 15
+updates: 1000
+matches_per_update: 64
+gamma: 0.999
+lam: 1.0
+lr: 1.0e-5
+update:
+  epochs: 4
+  minibatch_size: 4096
+  grad_clip: 1.0
+loss:
+  clip: 0.2
+  value_weight: 0.5
+  entropy_weight: 0.0
+  # BC の重みからの距離の2乗の係数(Actor の部分だけ)
+  reference_weight: 1.0e-3
+  normalize_advantage: true
+# 最初の数回は Critic だけを学習する(BC では Critic を学習していないため)
+warmup:
+  updates: 5
+  lr: 3.0e-4
+  update: {}
+# 途中の報酬(撃墜 +w、被撃墜 -w)。initial: 0 で試合の得点だけになる
+shaping:
+  initial: 0.05
+  decay_updates: 100
+league:
+  self_play: 0.5
+  pool: 0.3
+  anchor: 0.2
+  pool_size: 20
+snapshot_every: 10
+eval:
+  every: 10
+  matches: 64
+  # 評価のカードは毎回同じにする
+  seed: 12345
+  # 昇格の条件(今のモデルから見た平均得点)
+  promote_vs_best: 0.55
+  promote_vs_anchor: 0.60
+  # 記録だけする相手
+  benchmarks: [benchmark_fixed]
+
+hydra:
+  run:
+    dir: ${acac_interim:}/ppo/${name}/${now:%Y%m%d-%H%M%S}
+  job:
+    chdir: false

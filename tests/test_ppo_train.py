@@ -1,0 +1,163 @@
+import json
+from collections import Counter
+from dataclasses import asdict
+
+import numpy as np
+import pytest
+import torch
+
+from acac.models.network import ModelConfig, PolicyNetwork
+from acac.policies.neural import NeuralPolicy
+from acac.training.ppo.league import League, LeagueConfig, _counts
+from acac.training.ppo.rollout import SELF_PLAY
+from acac.training.ppo.train import load_initial_model, run, shaping_weight
+
+SMALL = dict(d_model=32, num_heads=2, ffn_dim=64, encoder_layers=1, decoder_layers=1)
+
+
+# --- 相手の選び方 ---
+
+
+def test_counts_follow_ratios_and_sum_to_total():
+    assert _counts(64, [0.5, 0.3, 0.2]) == [32, 19, 13]
+    assert sum(_counts(7, [0.5, 0.3, 0.2])) == 7
+
+
+def _league(pool_size=20):
+    return League(LeagueConfig(pool_size=pool_size), "anchor", lambda path: f"loaded:{path}")
+
+
+def test_opponents_follow_ratios():
+    league = _league()
+    league.add("a.pt")
+    league.add("b.pt")
+    opponents = league.opponents(64, np.random.default_rng(0))
+    kinds = Counter(o if o in (SELF_PLAY, "anchor") else "pool" for o in opponents)
+    assert kinds == {SELF_PLAY: 32, "pool": 19, "anchor": 13}
+    assert set(o for o in opponents if o.startswith("loaded:")) <= {"loaded:a.pt", "loaded:b.pt"}
+
+
+def test_empty_pool_falls_back_to_self_play():
+    opponents = _league().opponents(10, np.random.default_rng(0))
+    assert Counter(opponents) == {SELF_PLAY: 8, "anchor": 2}
+
+
+def test_pool_uses_newest_checkpoints():
+    league = _league(pool_size=2)
+    for name in ("a.pt", "b.pt", "c.pt"):
+        league.add(name)
+    assert league.candidates() == ["b.pt", "c.pt"]
+    restored = _league(pool_size=2)
+    restored.load_state_dict(league.state_dict())
+    assert restored.pool == ["a.pt", "b.pt", "c.pt"]
+
+
+def test_shaping_weight_decays_to_zero():
+    assert shaping_weight(0.1, 10, 0) == pytest.approx(0.1)
+    assert shaping_weight(0.1, 10, 5) == pytest.approx(0.05)
+    assert shaping_weight(0.1, 10, 10) == 0.0
+    assert shaping_weight(0.1, 10, 20) == 0.0
+    assert shaping_weight(0.1, 0, 0) == 0.0
+
+
+# --- 学習ループ ---
+
+
+def _bc_checkpoint(path):
+    torch.manual_seed(0)
+    model = PolicyNetwork(ModelConfig(**SMALL))
+    torch.save({"model_config": asdict(model.config), "state_dict": model.state_dict()}, path)
+    return model
+
+
+def _config(init, updates):
+    return {
+        "resume": None,
+        "init": str(init),
+        "seed": 0,
+        "device": "cpu",
+        "num_workers": 2,
+        "updates": updates,
+        "matches_per_update": 2,
+        "gamma": 0.999,
+        "lam": 1.0,
+        "lr": 1e-3,
+        "update": {"epochs": 1, "minibatch_size": 256, "grad_clip": 1.0},
+        "loss": {
+            "clip": 0.2,
+            "value_weight": 0.5,
+            "entropy_weight": 0.0,
+            "reference_weight": 1e-3,
+            "normalize_advantage": True,
+        },
+        "warmup": {"updates": 1, "lr": 1e-3, "update": {}},
+        "shaping": {"initial": 0.05, "decay_updates": 2},
+        "league": {"self_play": 0.5, "pool": 0.5, "anchor": 0.0, "pool_size": 20},
+        "snapshot_every": 1,
+        "eval": {
+            "every": 3,
+            "matches": 2,
+            "seed": 1,
+            "promote_vs_best": 0.55,
+            "promote_vs_anchor": 0.6,
+            "benchmarks": [],
+        },
+    }
+
+
+def test_load_initial_model_adds_critic_and_keeps_actor(tmp_path):
+    bc = _bc_checkpoint(tmp_path / "bc.pt")
+    model, reference = load_initial_model(tmp_path / "bc.pt", torch.device("cpu"))
+    assert model.privileged_embedding is not None
+    assert set(reference) == {n for n, _ in bc.named_parameters()}
+    for name, param in bc.named_parameters():
+        torch.testing.assert_close(model.get_parameter(name), param)
+
+
+def test_training_loop_warms_up_resumes_and_evaluates(tmp_path):
+    bc = _bc_checkpoint(tmp_path / "bc.pt")
+    out_dir = tmp_path / "run"
+
+    def config(updates, resume=True):
+        c = _config(tmp_path / "bc.pt", updates)
+        # 昇格の経路を通すため、評価のたびに必ず昇格させる
+        c["eval"].update(every=2, promote_vs_best=0.0, promote_vs_anchor=0.0)
+        return dict(c, resume=str(out_dir)) if resume else c
+
+    run(config(1, resume=False), out_dir, log=lambda _: None)
+
+    # 1回目はウォームアップなので、Actor は BC のまま
+    state = torch.load(out_dir / "last.pt", weights_only=False)
+    assert state["update"] == 1
+    for name, param in bc.state_dict().items():
+        torch.testing.assert_close(state["state_dict"][name], param)
+    assert len(state["league"]["pool"]) == 1
+    assert state["best"]["update"] is None
+
+    # 2回目の評価の相手は anchor(best はまだ BC)。昇格して best.pt ができる
+    result = run(config(2), tmp_path / "unused", log=lambda _: None)
+    assert set(result["eval"]) == {"anchor"}
+    assert result["promoted"]
+    state = torch.load(out_dir / "last.pt", weights_only=False)
+    assert state["best"] == {"path": str(out_dir / "best.pt"), "update": 2}
+    best = NeuralPolicy.load(out_dir / "best.pt", "cpu")
+    for name, param in state["state_dict"].items():
+        torch.testing.assert_close(best.model.state_dict()[name], param)
+
+    # 再開すると、評価の相手に best.pt が加わる
+    result = run(config(4), tmp_path / "unused", log=lambda _: None)
+    assert set(result["eval"]) == {"best", "anchor"}
+
+    lines = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text().splitlines()]
+    assert [r["update"] for r in lines] == [1, 2, 3, 4]
+    assert [r["phase"] for r in lines] == ["warmup", "ppo", "ppo", "ppo"]
+    assert lines[0]["shaping_weight"] == pytest.approx(0.05)
+    assert lines[2]["shaping_weight"] == 0.0
+    assert all("return_std" in r and "value_rmse" in r for r in lines)
+    state = torch.load(out_dir / "last.pt", weights_only=False)
+    assert state["update"] == 4
+    assert len(state["league"]["pool"]) == 4
+    assert any(
+        not torch.equal(state["state_dict"][name], param) for name, param in bc.state_dict().items()
+    )
+    assert len((out_dir / "commit.txt").read_text().splitlines()) == 3
