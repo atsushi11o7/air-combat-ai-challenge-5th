@@ -6,7 +6,7 @@ resume: null
 init: ${acac_interim:}/bc/yaw21_w10/20261209-033040/best.pt
 seed: 0
 device: cuda
-num_workers: 15
+num_workers: 16
 updates: 1000
 matches_per_update: 64
 gamma: 0.999
