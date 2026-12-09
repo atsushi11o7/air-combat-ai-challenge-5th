@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
-from ...models.network import collate
+from ...models.network import collate, to_device
 from .gae import gae
 
 
@@ -93,9 +93,13 @@ def _map(tree, fn):
 
 def stack_tree(items: list, device="cpu") -> dict | torch.Tensor:
     """同じ構造の辞書(葉は numpy 配列)のリストを、先頭にバッチの次元を付けたテンソルの辞書にする。"""
-    if isinstance(items[0], dict):
-        return {k: stack_tree([item[k] for item in items], device) for k in items[0]}
-    return torch.from_numpy(np.stack(items)).to(device)
+
+    def stack(nodes):
+        if isinstance(nodes[0], dict):
+            return {k: stack([n[k] for n in nodes]) for k in nodes[0]}
+        return np.stack(nodes)
+
+    return to_device(stack(items), device)
 
 
 def build_batch(

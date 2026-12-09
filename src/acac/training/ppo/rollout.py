@@ -106,6 +106,9 @@ class Learner:
     """
 
     def __init__(self, model: PolicyNetwork, device: torch.device | str):
+        # train / eval は推論のたびには切り替えない(全モジュールを辿るので遅い)。collect の最初に
+        # eval にし、ppo_update / value_warmup が train に戻す。このネットワークには dropout も
+        # BatchNorm もないので出力はどちらでも同じだが、Transformer は eval のときだけ速い経路を使う
         self.model = model
         self.device = torch.device(device)
 
@@ -123,15 +126,12 @@ class Learner:
         """
         if not observations:
             return []
-        was_training = self.model.training
-        self.model.eval()
         obs = collate(observations, self.device)
         out = self.model(obs, stack_tree(privileged, self.device))
         action = sample(out)
         logp = log_prob(out, action, obs["fighter_valid"]).cpu().numpy()
         value = out.value.cpu().numpy()
         action = {k: v.cpu().numpy() for k, v in action.items()}
-        self.model.train(was_training)
         return [
             {
                 "command": {"motion": action["motion"][i], "target": action["target"][i]},
@@ -214,6 +214,7 @@ def collect(
     entrants = {
         e.label: e for e in opponents if e != SELF_PLAY and getattr(e, "policy", None) is not None
     }
+    learner.model.eval()
     collected = Collected()
     pending = list(reversed(make_cards(opponents, seed)))
     total = len(pending)

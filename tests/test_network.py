@@ -191,3 +191,23 @@ def test_sample_returns_command_of_chosen_yaw_bin(model):
         expected = yaw_values(model.config.yaw_bins)[actions["yaw"]]
         torch.testing.assert_close(actions["motion"][..., 0], expected)
         assert (actions["motion"].abs() <= 1.0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU がない")
+def test_packed_transfer_matches_cpu():
+    from acac.models.network import to_device
+
+    tree = {
+        "a": {"x": np.arange(12, dtype=np.float32).reshape(3, 4), "m": np.array([True, False])},
+        "b": np.arange(6, dtype=np.float32).reshape(2, 3) + 0.5,
+        "c": np.array([[1, 2], [3, 4]], dtype=np.int64),
+    }
+    on_gpu = to_device(tree, "cuda")
+    on_cpu = to_device(tree, "cpu")
+    for path in (("a", "x"), ("a", "m"), ("b",), ("c",)):
+        gpu, cpu = on_gpu, on_cpu
+        for key in path:
+            gpu, cpu = gpu[key], cpu[key]
+        assert gpu.device.type == "cuda"
+        assert gpu.dtype == cpu.dtype
+        assert torch.equal(gpu.cpu(), cpu)

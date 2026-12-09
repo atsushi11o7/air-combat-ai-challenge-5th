@@ -62,6 +62,52 @@ class PolicyOutput:
     value: torch.Tensor | None = None
 
 
+def _leaves(tree, prefix=()):
+    if isinstance(tree, dict):
+        for key, value in tree.items():
+            yield from _leaves(value, (*prefix, key))
+    else:
+        yield prefix, tree
+
+
+def to_device(tree, device: torch.device | str = "cpu"):
+    """numpy 配列を葉に持つ辞書を、同じ構造のテンソルの辞書にする。
+
+    GPU に送るときは、配列を型ごとに1つにつなげてから送る。小さい配列を1つずつ送ると、
+    送る回数ぶんの待ち時間がかかるため(rollout の推論で、送る時間の大半がこれだった)。
+
+    Args:
+        tree: numpy 配列を葉に持つ(入れ子の)辞書。
+        device: テンソルを置くデバイス。
+
+    Returns:
+        同じ構造のテンソルの辞書。
+    """
+    leaves = list(_leaves(tree))
+    device = torch.device(device)
+    if device.type == "cpu":
+        tensors = {path: torch.from_numpy(np.ascontiguousarray(a)) for path, a in leaves}
+    else:
+        tensors = {}
+        by_dtype: dict[np.dtype, list] = {}
+        for path, array in leaves:
+            by_dtype.setdefault(array.dtype, []).append((path, array))
+        for group in by_dtype.values():
+            flat = np.concatenate([a.reshape(-1) for _, a in group])
+            sent = torch.from_numpy(flat).to(device)
+            offset = 0
+            for path, array in group:
+                tensors[path] = sent[offset : offset + array.size].view(array.shape)
+                offset += array.size
+
+    def build(node, prefix=()):
+        if isinstance(node, dict):
+            return {k: build(v, (*prefix, k)) for k, v in node.items()}
+        return tensors[prefix]
+
+    return build(tree)
+
+
 def collate(observations: list[dict], device: torch.device | str = "cpu") -> dict:
     """観測のリストを、バッチの次元を付けたテンソルの辞書にする。
 
@@ -73,19 +119,20 @@ def collate(observations: list[dict], device: torch.device | str = "cpu") -> dic
         観測と同じ構造で、各配列を (B, ...) のテンソルにしたもの。
     """
 
-    def stack(arrays):
-        return torch.from_numpy(np.stack(arrays)).to(device)
-
-    return {
-        "tokens": {
-            name: stack([o["tokens"][name] for o in observations]) for name in spec.TOKEN_SPECS
+    stack = np.stack
+    return to_device(
+        {
+            "tokens": {
+                name: stack([o["tokens"][name] for o in observations]) for name in spec.TOKEN_SPECS
+            },
+            "masks": {
+                name: stack([o["masks"][name] for o in observations]) for name in spec.TOKEN_SPECS
+            },
+            "legal_target": stack([o["legal_target"] for o in observations]),
+            "fighter_valid": stack([o["fighter_valid"] for o in observations]),
         },
-        "masks": {
-            name: stack([o["masks"][name] for o in observations]) for name in spec.TOKEN_SPECS
-        },
-        "legal_target": stack([o["legal_target"] for o in observations]),
-        "fighter_valid": stack([o["fighter_valid"] for o in observations]),
-    }
+        device,
+    )
 
 
 class TokenEmbedding(nn.Module):
@@ -333,8 +380,13 @@ def yaw_index(yaw: torch.Tensor, bins: int) -> torch.Tensor:
     return torch.round(unit * (bins - 1)).long()
 
 
+def _categorical(logits: torch.Tensor) -> Categorical:
+    # 入力の検査(既定で有効)は、推論1回ごとに無視できない時間がかかる。logits は常に有限
+    return Categorical(logits=logits, validate_args=False)
+
+
 def _accel_distribution(out: PolicyOutput) -> Beta:
-    return Beta(out.accel[..., 0], out.accel[..., 1])
+    return Beta(out.accel[..., 0], out.accel[..., 1], validate_args=False)
 
 
 def sample(out: PolicyOutput, deterministic: bool = False) -> dict[str, torch.Tensor]:
@@ -354,9 +406,9 @@ def sample(out: PolicyOutput, deterministic: bool = False) -> dict[str, torch.Te
         unit = accel_dist.mean
         target = out.target.argmax(dim=-1)
     else:
-        yaw = Categorical(logits=out.yaw).sample()
+        yaw = _categorical(out.yaw).sample()
         unit = accel_dist.sample()
-        target = Categorical(logits=out.target).sample()
+        target = _categorical(out.target).sample()
     yaw_value = yaw_values(out.yaw.shape[-1], out.yaw.device)[yaw]
     motion = torch.stack([yaw_value, unit * 2.0 - 1.0], dim=-1)
     return {"motion": motion, "yaw": yaw, "target": target}
@@ -380,8 +432,8 @@ def log_prob(
     """
     unit = ((action["motion"][..., 1] + 1.0) / 2.0).clamp(BETA_EPS, 1.0 - BETA_EPS)
     per_fighter = _accel_distribution(out).log_prob(unit)
-    per_fighter = per_fighter + Categorical(logits=out.yaw).log_prob(action["yaw"])
-    per_fighter = per_fighter + Categorical(logits=out.target).log_prob(action["target"])
+    per_fighter = per_fighter + _categorical(out.yaw).log_prob(action["yaw"])
+    per_fighter = per_fighter + _categorical(out.target).log_prob(action["target"])
     return (per_fighter * fighter_valid.to(per_fighter.dtype)).sum(-1)
 
 
@@ -396,6 +448,6 @@ def entropy(out: PolicyOutput, fighter_valid: torch.Tensor) -> torch.Tensor:
         (B,) の entropy。
     """
     per_fighter = _accel_distribution(out).entropy()
-    per_fighter = per_fighter + Categorical(logits=out.yaw).entropy()
-    per_fighter = per_fighter + Categorical(logits=out.target).entropy()
+    per_fighter = per_fighter + _categorical(out.yaw).entropy()
+    per_fighter = per_fighter + _categorical(out.target).entropy()
     return (per_fighter * fighter_valid.to(per_fighter.dtype)).sum(-1)
