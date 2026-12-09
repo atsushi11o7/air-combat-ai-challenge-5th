@@ -22,6 +22,8 @@ class Trajectory:
         values: 各ステップの、行動を選んだときの価値。
         rewards: 各ステップの行動から次の観測までの報酬。
         complete: 試合が最後まで終わったか。ワーカーが落ちた試合などは False のまま。
+        kills: 試合を通して撃墜した敵の戦闘機の数(ログ用。途中の報酬はこれに重みを掛けたもの)。
+        losses: 試合を通して撃墜された自陣営の戦闘機の数(ログ用)。
     """
 
     observations: list[dict] = field(default_factory=list)
@@ -31,6 +33,8 @@ class Trajectory:
     values: list[float] = field(default_factory=list)
     rewards: list[float] = field(default_factory=list)
     complete: bool = False
+    kills: int = 0
+    losses: int = 0
 
     def __len__(self) -> int:
         return len(self.rewards)
@@ -87,9 +91,10 @@ def _map(tree, fn):
     return fn(tree)
 
 
-def _stack(items: list, device) -> dict | torch.Tensor:
+def stack_tree(items: list, device="cpu") -> dict | torch.Tensor:
+    """同じ構造の辞書(葉は numpy 配列)のリストを、先頭にバッチの次元を付けたテンソルの辞書にする。"""
     if isinstance(items[0], dict):
-        return {k: _stack([item[k] for item in items], device) for k in items[0]}
+        return {k: stack_tree([item[k] for item in items], device) for k in items[0]}
     return torch.from_numpy(np.stack(items)).to(device)
 
 
@@ -132,8 +137,8 @@ def build_batch(
 
     batch = Batch(
         obs=collate(flat("observations"), device),
-        privileged=_stack(flat("privileged"), device),
-        actions=_stack(flat("actions"), device),
+        privileged=stack_tree(flat("privileged"), device),
+        actions=stack_tree(flat("actions"), device),
         old_log_probs=vector([np.array(t.log_probs) for t in kept]),
         old_values=vector([np.array(t.values) for t in kept]),
         advantages=vector(advantages),
