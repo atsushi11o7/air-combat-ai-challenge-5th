@@ -8,12 +8,13 @@ remote の陣営に観測がない間(全機が落ちた後など)は、ワー�
 import copy
 import os
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ..paths import COMMON_DIR
 from .players import PLAYERS
+from .privileged import build_privileged, fighters_alive
 from .score import TEAMS, episode_scores
 
 
@@ -53,6 +54,13 @@ class StepOutput:
         done: 試合が終わったか。
         spaces: reset の直後だけ入る。Agent ごとの (observation_space, action_space)。
         result: 試合の終了時だけ入る。
+        rewards: 陣営ごとの、前回その陣営に返してから今回までの報酬。試合の終了時に
+            「得点 − 0.5」が入り、途中は0。観測のある陣営(試合の終了時は remote の全陣営)だけ。
+        events: 陣営ごとの、前回その陣営に返してから今回までの ``kills``(敵の戦闘機が減った数)と
+            ``losses``(自陣営の戦闘機が減った数)。途中の報酬は学習側でこれに重みを掛けて作る。
+            rewards と同じ陣営だけ。
+        privileged: reset で privileged=True にしたとき、観測のある remote の陣営ごとの特権情報
+            (privileged.build_privileged の形)。試合の終了時は入らない。
     """
 
     obs: dict[str, Any]
@@ -60,6 +68,9 @@ class StepOutput:
     done: bool
     spaces: dict[str, tuple[Any, Any]] | None = None
     result: dict[str, Any] | None = None
+    rewards: dict[str, float] = field(default_factory=dict)
+    events: dict[str, dict[str, int]] = field(default_factory=dict)
+    privileged: dict[str, dict] | None = None
 
 
 class Worker:
@@ -103,6 +114,7 @@ class Worker:
         self.record_to: str | None = None
         self.policies: dict[str, Any] = {}
         self.warmed_up = False
+        self.with_privileged = False
 
     def _apply_card(self, card, record: bool):
         """対戦カードを環境の設定に反映する。
@@ -146,6 +158,7 @@ class Worker:
         remote: list[str],
         record: bool = False,
         record_to: str | None = None,
+        privileged: bool = False,
     ) -> StepOutput:
         """対戦カードの試合を始める。
 
@@ -155,11 +168,13 @@ class Worker:
             record: BC の教師データを記録するか。記録は ``recorder()`` で読む。
             record_to: 指定すると記録し、試合の終了時にこのパスに保存する。試合 ID は
                 ``card["match_id"]``。
+            privileged: remote の陣営の観測と一緒に特権情報も返すか。
 
         Returns:
             remote の陣営の最初の観測と、観測・行動の空間。
         """
         self.record_to = record_to
+        self.with_privileged = privileged
         record = record or record_to is not None
         self.card, self.remote, self.record = card, set(remote), record
         if not self.warmed_up:
@@ -186,6 +201,8 @@ class Worker:
         self.infos = {k: None for k in self.obs}
         self.steps = 0
         self._begin_scoring()
+        self.alive = fighters_alive(self.env.manager)
+        self.pending = {t: {"reward": 0.0, "kills": 0, "losses": 0} for t in self.remote}
         output = self._advance(None)
         output.spaces = {k: v for k, v in self.spaces.items() if team_of(k) in self.remote}
         return output
@@ -220,9 +237,10 @@ class Worker:
         while True:
             remote_obs = {k: o for k, o in self.obs.items() if team_of(k) in self.remote}
             if remote_obs and remote_actions is None:
-                return StepOutput(
+                output = StepOutput(
                     obs=remote_obs, agent_done={k: self.dones[k] for k in remote_obs}, done=False
                 )
+                return self._attach(output, {team_of(k) for k in remote_obs})
             actions = {}
             if remote_obs:
                 missing = set(remote_obs) - set(remote_actions)
@@ -239,18 +257,42 @@ class Worker:
                     )
             self.obs, self.rewards, terminated, truncated, self.infos = self.env.step(actions)
             self.steps += 1
+            self._count_events()
             self.dones = {k: terminated.get(k, False) or truncated.get(k, False) for k in self.obs}
             if terminated.get("__all__") or truncated.get("__all__"):
                 remote_obs = {k: o for k, o in self.obs.items() if team_of(k) in self.remote}
                 result = self._result()
                 if self.record_to is not None:
                     self._save_record(result)
-                return StepOutput(
+                for team in self.remote:
+                    self.pending[team]["reward"] += result["scores"][team] - 0.5
+                output = StepOutput(
                     obs=remote_obs,
                     agent_done={k: True for k in remote_obs},
                     done=True,
                     result=result,
                 )
+                return self._attach(output, set(self.remote))
+
+    def _count_events(self):
+        """戦闘機の生存数の変化を、remote の陣営の撃墜・被撃墜として数える。"""
+        alive = fighters_alive(self.env.manager)
+        for team in self.remote:
+            enemy = next(t for t in TEAMS if t != team)
+            self.pending[team]["kills"] += self.alive[enemy] - alive[enemy]
+            self.pending[team]["losses"] += self.alive[team] - alive[team]
+        self.alive = alive
+
+    def _attach(self, output: StepOutput, teams: set[str]) -> StepOutput:
+        """返す陣営の報酬・出来事(と特権情報)を出力に付け、溜めていた分を0に戻す。"""
+        for team in teams:
+            pending = self.pending[team]
+            output.rewards[team] = pending["reward"]
+            output.events[team] = {"kills": pending["kills"], "losses": pending["losses"]}
+            self.pending[team] = {"reward": 0.0, "kills": 0, "losses": 0}
+        if self.with_privileged and not output.done:
+            output.privileged = {t: build_privileged(self.env.manager, t) for t in teams}
+        return output
 
     def _save_record(self, result: dict[str, Any]):
         from ..bc.dataset import build_match, save_match
@@ -327,7 +369,8 @@ class Worker:
 def run_worker(conn):
     """子プロセスの入口。メッセージを受けて Worker を動かし、結果を返す。
 
-    受けるメッセージは ("reset", card, remote, record_to) / ("step", actions) / ("close",)。
+    受けるメッセージは ("reset", card, remote, record_to, privileged) / ("step", actions) /
+    ("close",)。
     返すメッセージは ("ok", StepOutput) か ("error", traceback)。エラーの後は終了する。
 
     Args:
@@ -339,7 +382,10 @@ def run_worker(conn):
         message = conn.recv()
         try:
             if message[0] == "reset":
-                conn.send(("ok", worker.reset(message[1], message[2], record_to=message[3])))
+                card, remote, record_to, privileged = message[1:]
+                conn.send(
+                    ("ok", worker.reset(card, remote, record_to=record_to, privileged=privileged))
+                )
             elif message[0] == "step":
                 conn.send(("ok", worker.step(message[1])))
             elif message[0] == "close":

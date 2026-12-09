@@ -97,3 +97,53 @@ def test_recording_can_be_switched_on_same_worker(worker):
     assert recorded[0] > 0
     assert recorded[1] == 0
     assert recorded[2] > 0
+
+
+def test_worker_returns_rewards_events_and_privileged(worker):
+    from acac.training.env.privileged import MAX_MISSILES, NUM_AIRCRAFT, PRIVILEGED_DIMS
+
+    card = MatchMaker(2).make({"Blue": "benchmark_fixed", "Red": "token"})
+    output = worker.reset(card, remote=["Red"], privileged=True)
+    action = {"motion": np.zeros((4, 2), dtype=np.float32), "target": np.zeros(4, dtype=int)}
+    total = {"reward": 0.0, "kills": 0, "losses": 0}
+    observed = 0
+    while True:
+        assert set(output.rewards) == set(output.events) == {"Red"}
+        total["reward"] += output.rewards["Red"]
+        total["kills"] += output.events["Red"]["kills"]
+        total["losses"] += output.events["Red"]["losses"]
+        if output.done:
+            break
+        assert output.rewards["Red"] == 0.0
+        privileged = output.privileged["Red"]
+        tokens, masks = privileged["tokens"], privileged["masks"]
+        for name, dim in PRIVILEGED_DIMS.items():
+            assert tokens[name].shape[1] == dim
+            assert tokens[name].dtype == np.float32
+        assert tokens["aircraft"].shape[0] == NUM_AIRCRAFT
+        assert tokens["missile"].shape[0] == MAX_MISSILES
+        assert masks["aircraft"].all()
+        # 特権情報の自陣営の戦闘機(自陣営・戦闘機・生存)の位置は、観測の own の位置と一致する
+        aircraft = tokens["aircraft"]
+        own = aircraft[(aircraft[:, 0] == 1) & (aircraft[:, 1] == 0) & (aircraft[:, 2] == 1)]
+        obs = next(iter(output.obs.values()))
+        alive = obs["masks"]["own"] & (obs["tokens"]["own"][:, 0] == 1)
+        expected = obs["tokens"]["own"][alive][:, 1:3]
+        np.testing.assert_allclose(
+            np.sort(own[:, 3:5], axis=0), np.sort(expected, axis=0), atol=1e-4
+        )
+        observed += 1
+        output = worker.step({name: action for name in output.obs})
+    assert output.privileged is None
+    result = output.result
+    assert observed > 0
+    assert total["reward"] == pytest.approx(result["scores"]["Red"] - 0.5)
+    assert total["losses"] == 4 - result["alive"]["Red"]
+    assert total["kills"] == 4 - result["alive"]["Blue"]
+
+
+def test_worker_omits_privileged_by_default(worker):
+    card = MatchMaker(3).make({"Blue": "benchmark_fixed", "Red": "token"})
+    output = worker.reset(card, remote=["Red"])
+    assert output.privileged is None
+    assert output.rewards == {"Red": 0.0}
