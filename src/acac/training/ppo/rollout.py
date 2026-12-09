@@ -11,7 +11,7 @@ import torch
 
 from ...evaluation.arena import Entrant
 from ...models.network import PolicyNetwork, collate, log_prob, sample
-from ..env.batching import gather, requests_of, respond
+from ..env.batching import gather, requests_of, respond, send_responses
 from ..env.matchmaking import MatchMaker
 from ..env.score import TEAMS
 from ..env.vec_env import VecEnv
@@ -301,11 +301,7 @@ def collect(
                     f"ワーカー {request.worker} の観測が別の試合・ステップに分かれた"
                 )
             actions[request.agent] = out["command"]
-        for index, (episode, step, actions) in responses.items():
-            if (episode, step) != (episodes[index], steps[index]):
-                raise RuntimeError(f"ワーカー {index} に古い行動を送ろうとした")
-            steps[index] += 1
-            env.step(index, actions)
+        send_responses(env, responses, episodes, steps)
     return collected
 
 

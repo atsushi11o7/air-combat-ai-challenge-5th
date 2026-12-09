@@ -48,31 +48,63 @@ class VecEnv:
         # AMD Zen 5 の RDSEED の不具合で reset が失敗するのを避ける(native/README.md)。
         # spawn で起動するワーカーは、ここで設定した LD_PRELOAD を引き継ぐ
         self.preload = rdseed_fix.enable()
-        for index in range(num_workers):
-            self._start(index)
-        for index in range(num_workers):
-            self._expect_ready(index)
+        try:
+            for index in range(num_workers):
+                self._start(index)
+            for index in range(num_workers):
+                self._expect_ready(index)
+        except BaseException:
+            self.close()
+            raise
 
     def _start(self, index: int):
         parent, child = _CONTEXT.Pipe()
-        process = _CONTEXT.Process(target=run_worker, args=(child,), daemon=True)
-        process.start()
-        child.close()
+        try:
+            process = _CONTEXT.Process(target=run_worker, args=(child,), daemon=True)
+            process.start()
+        except BaseException:
+            parent.close()
+            raise
+        finally:
+            child.close()
         self._processes[index], self._conns[index] = process, parent
 
     def _expect_ready(self, index: int):
-        tag, _ = self._conns[index].recv()
+        try:
+            tag, _ = self._conns[index].recv()
+        except (EOFError, OSError) as error:
+            raise RuntimeError(f"ワーカー {index} が準備完了前に終了した") from error
         if tag != "ready":
             raise RuntimeError(f"ワーカー {index} が起動しなかった: {tag}")
 
+    def _stop(self, index: int):
+        conn, process = self._conns[index], self._processes[index]
+        if conn is None:
+            return
+        try:
+            if not self._waiting[index]:
+                conn.send(("close",))
+        except OSError:
+            pass
+        finally:
+            conn.close()
+        process.join(timeout=5)
+        if process.is_alive():
+            process.kill()
+            process.join()
+        process.close()
+        self._conns[index] = self._processes[index] = None
+        self._waiting[index] = False
+
     def _restart(self, index: int):
-        self._conns[index].close()
-        self._processes[index].join(timeout=5)
-        if self._processes[index].is_alive():
-            self._processes[index].kill()
+        self._stop(index)
         self.restarts += 1
         self._start(index)
-        self._expect_ready(index)
+        try:
+            self._expect_ready(index)
+        except BaseException:
+            self._stop(index)
+            raise
 
     def _send(self, index: int, message: tuple):
         if self._waiting[index]:
@@ -99,7 +131,14 @@ class VecEnv:
             privileged: remote の陣営の観測と一緒に特権情報も返すか(PPO の Critic 用)。
             shaping: 途中の報酬を計算するか(PPO の報酬の整形用)。
         """
-        self._send(index, ("reset", card, remote, record_to, privileged, shaping))
+        options = {
+            "card": card,
+            "remote": remote,
+            "record_to": record_to,
+            "privileged": privileged,
+            "shaping": shaping,
+        }
+        self._send(index, ("reset", options))
 
     def step(self, index: int, actions: dict[str, Any]):
         """ワーカーに行動を送る。結果は receive で受け取る。
@@ -141,15 +180,7 @@ class VecEnv:
 
     def close(self):
         for index in range(self.num_workers):
-            try:
-                if not self._waiting[index]:
-                    self._conns[index].send(("close",))
-            except (BrokenPipeError, OSError):
-                pass
-        for process in self._processes:
-            process.join(timeout=5)
-            if process.is_alive():
-                process.kill()
+            self._stop(index)
 
     def __enter__(self):
         return self

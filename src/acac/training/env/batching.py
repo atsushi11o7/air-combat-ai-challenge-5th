@@ -117,3 +117,17 @@ def requests_of(
         Request(received.index, episode, step, agent, team_of(agent), obs)
         for agent, obs in received.output.obs.items()
     ]
+
+
+def send_responses(
+    env: VecEnv,
+    responses: dict[int, tuple[int, int, dict[str, Any]]],
+    episodes: dict[int, int],
+    steps: dict[int, int],
+) -> None:
+    """応答の試合とステップを照合してから送信する。"""
+    for index, (episode, step, actions) in responses.items():
+        if (episode, step) != (episodes[index], steps[index]):
+            raise RuntimeError(f"ワーカー {index} に古い行動を送ろうとした")
+        env.step(index, actions)
+        steps[index] += 1

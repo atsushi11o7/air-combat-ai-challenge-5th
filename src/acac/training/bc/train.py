@@ -16,6 +16,7 @@ from typing import Any
 import torch
 
 from ...models.network import ModelConfig, PolicyNetwork
+from ..checkpoint import save_checkpoint
 from ..paths import INTERIM_DIR, PROCESSED_DIR
 from .data import TensorDataset, make_split
 from .losses import LossConfig, Metrics, bc_loss
@@ -137,10 +138,10 @@ def run(config: dict[str, Any], out_dir: Path, data_dir: Path | None = None, log
             "data_dir": str(data_dir),
             "split": split,
         }
-        torch.save(checkpoint, out_dir / "last.pt")
+        save_checkpoint(checkpoint, out_dir / "last.pt")
         if result["val_loss"] < best:
             best = result["val_loss"]
-            torch.save(checkpoint, out_dir / "best.pt")
+            save_checkpoint(checkpoint, out_dir / "best.pt")
         log(
             f"[{epoch}/{config['epochs']}] train {result['train_loss']:.4f} "
             f"val {result['val_loss']:.4f} (yaw {result['val_yaw_nll']:.3f} "

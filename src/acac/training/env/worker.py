@@ -383,8 +383,7 @@ class Worker:
 def run_worker(conn):
     """子プロセスの入口。メッセージを受けて Worker を動かし、結果を返す。
 
-    受けるメッセージは ("reset", card, remote, record_to, privileged, shaping) / ("step", actions) /
-    ("close",)。
+    受けるメッセージは ("reset", 名前付き引数の辞書) / ("step", actions) / ("close",)。
     返すメッセージは ("ok", StepOutput) か ("error", traceback)。エラーの後は終了する。
 
     Args:
@@ -396,11 +395,7 @@ def run_worker(conn):
         message = conn.recv()
         try:
             if message[0] == "reset":
-                card, remote, record_to, privileged, shaping = message[1:]
-                output = worker.reset(
-                    card, remote, record_to=record_to, privileged=privileged, shaping=shaping
-                )
-                conn.send(("ok", output))
+                conn.send(("ok", worker.reset(**message[1])))
             elif message[0] == "step":
                 conn.send(("ok", worker.step(message[1])))
             elif message[0] == "close":

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..training.env.batching import gather, requests_of, respond
+from ..training.env.batching import gather, requests_of, respond, send_responses
 from ..training.env.matchmaking import MatchMaker
 from ..training.env.players import PLAYERS
 from ..training.env.score import TEAMS
@@ -160,11 +160,7 @@ def run_matches(
                     start(index)
             # 陣営は試合ごとに入れ替わるので、そのワーカーの今のカードで Policy を引く
             responses = respond(lambda r: policies_of(running[r.worker])[r.team], requests)
-            for index, (episode, step, actions) in responses.items():
-                if (episode, step) != (episodes[index], steps[index]):
-                    raise RuntimeError(f"ワーカー {index} に古い行動を送ろうとした")
-                steps[index] += 1
-                env.step(index, actions)
+            send_responses(env, responses, episodes, steps)
     return results
 
 
