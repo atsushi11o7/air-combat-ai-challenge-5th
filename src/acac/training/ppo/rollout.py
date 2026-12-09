@@ -31,7 +31,7 @@ class MatchRecorder:
 
     Args:
         teams: 学習中のモデルが動かす陣営。
-        shaping_weight: 途中の報酬の重み。撃墜1機で +w、被撃墜1機で -w。
+        shaping_weight: 途中の報酬(ワーカーの出力の events の ``shaping``)に掛ける重み。
 
     Attributes:
         trajectories: 陣営ごとの記録。
@@ -58,9 +58,8 @@ class MatchRecorder:
             trajectory = self.trajectories[team]
             trajectory.kills += events["kills"]
             trajectory.losses += events["losses"]
-            reward = output.rewards[team] + self.shaping_weight * (
-                events["kills"] - events["losses"]
-            )
+            trajectory.shaping += events["shaping"]
+            reward = output.rewards[team] + self.shaping_weight * events["shaping"]
             if trajectory.rewards:
                 trajectory.rewards[-1] += reward
             elif reward != 0.0:
@@ -201,7 +200,7 @@ def collect(
         learner: 学習中のモデルの推論。
         opponents: 試合ごとの相手(``make_cards`` を参照)。
         seed: 対戦カードの seed。
-        shaping_weight: 途中の報酬の重み。
+        shaping_weight: 途中の報酬の重み。0のときはワーカーで途中の報酬を計算しない。
         max_wait: 観測をまとめるとき、最初の1件が届いてから待つ秒数の上限。
         log: 途中経過を出す関数。
 
@@ -235,7 +234,9 @@ def collect(
         recorders[index] = MatchRecorder(card["learner_teams"], shaping_weight)
         episodes[index] = episodes.get(index, -1) + 1
         steps[index] = 0
-        env.reset(index, card, remote=remote_of(card), privileged=True)
+        env.reset(
+            index, card, remote=remote_of(card), privileged=True, shaping=shaping_weight != 0.0
+        )
 
     for index in range(min(env.num_workers, total)):
         start(index)

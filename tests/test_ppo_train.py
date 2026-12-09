@@ -52,6 +52,11 @@ def test_pool_uses_newest_checkpoints():
     assert restored.pool == ["a.pt", "b.pt", "c.pt"]
 
 
+def test_shaping_weight_is_constant_without_decay():
+    assert shaping_weight(0.25, None, 0) == 0.25
+    assert shaping_weight(0.25, None, 10_000) == 0.25
+
+
 def test_shaping_weight_decays_to_zero():
     assert shaping_weight(0.1, 10, 0) == pytest.approx(0.1)
     assert shaping_weight(0.1, 10, 5) == pytest.approx(0.05)
@@ -91,7 +96,7 @@ def _config(init, updates):
             "normalize_advantage": True,
         },
         "warmup": {"updates": 1, "lr": 1e-3, "update": {}},
-        "shaping": {"initial": 0.05, "decay_updates": 2},
+        "shaping": {"weight": 0.05, "decay_updates": 2},
         "league": {"self_play": 0.5, "pool": 0.5, "anchor": 0.0, "pool_size": 20},
         "snapshot_every": 1,
         "eval": {
@@ -143,6 +148,12 @@ def test_training_loop_warms_up_resumes_and_evaluates(tmp_path):
     best = NeuralPolicy.load(out_dir / "best.pt", "cpu")
     for name, param in state["state_dict"].items():
         torch.testing.assert_close(best.model.state_dict()[name], param)
+
+    # best.pt から次の学習を始めると、Critic ごと読み、L2 の罰の基準は Actor だけになる
+    model, reference = load_initial_model(out_dir / "best.pt", torch.device("cpu"))
+    for name, param in state["state_dict"].items():
+        torch.testing.assert_close(model.state_dict()[name], param)
+    assert set(reference) == {n for n, _ in bc.named_parameters()}
 
     # 再開すると、評価の相手に best.pt が加わる
     result = run(config(4), tmp_path / "unused", log=lambda _: None)

@@ -87,6 +87,7 @@ class VecEnv:
         remote: list[str],
         record_to: str | None = None,
         privileged: bool = False,
+        shaping: bool = False,
     ):
         """ワーカーに試合の開始を送る。結果は receive で受け取る。
 
@@ -96,8 +97,9 @@ class VecEnv:
             remote: Policy を学習側で動かす陣営の一覧。
             record_to: 指定すると BC の教師データを記録し、試合の終了時にワーカーがこのパスに保存する。
             privileged: remote の陣営の観測と一緒に特権情報も返すか(PPO の Critic 用)。
+            shaping: 途中の報酬を計算するか(PPO の報酬の整形用)。
         """
-        self._send(index, ("reset", card, remote, record_to, privileged))
+        self._send(index, ("reset", card, remote, record_to, privileged, shaping))
 
     def step(self, index: int, actions: dict[str, Any]):
         """ワーカーに行動を送る。結果は receive で受け取る。

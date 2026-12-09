@@ -1,0 +1,101 @@
+"""途中の報酬(報酬の整形)。初級セミナー教材の SeminarShaping01 / 02 と同じ報酬を使う。
+
+報酬の計算は配布物のサンプルの報酬(``R8ContestPyRewardSample01`` / ``02``)に任せる。サンプルの
+パッケージ ``r8_contest_sample`` は C++ のビルドと ray を要するのでインストールせず、2つの Python
+ファイルだけを読み込んで Factory に登録する。報酬はシミュレータの内部の情報から計算するが、使うのは
+学習時の Agent の外側(報酬)だけなので、ルール上問題ない。
+"""
+
+import importlib.util
+from typing import Any
+
+from ..paths import SIMULATOR_DIST
+
+SAMPLE_DIR = SIMULATOR_DIST / "simulator/sample/modules/r8_contest_sample/r8_contest_sample"
+
+# 係数は初級セミナー教材(data/raw/tutorial/configs/seminar_reward_models.json)と同じ
+SHAPING_MODELS: dict[str, dict[str, Any]] = {
+    "SeminarShaping01": {
+        "class": "R8ContestPyRewardSample01",
+        "config": {
+            "interval": {"unit": "time", "value": 0.1},
+            "pBite": 0.05,
+            "pMemT": 0.0,
+            "pDetect": 0.002,
+            "pVel": 0.0,
+            "pOmega": 0.0,
+            "pLine": 1e-05,
+            "pEnergy": 0.0,
+            "pLineAsPeak": True,
+        },
+    },
+    "SeminarShaping02": {
+        "class": "R8ContestPyRewardSample02",
+        "config": {
+            "interval": {"unit": "time", "value": 0.1},
+            "pAvoid": 0.0,
+            "pHitE_head": -0.0,
+            "pHitE_tail": 0.0,
+            "pCrash": -0.5,
+            "pHit_head": 0.1,
+            "pHit_tail": 0.1,
+            "pOut": -0.01,
+            "regardDefenseLineAsPenaltyLine": True,
+            "pAlive": 0.2,
+            "pFuelShortage": 0.0,
+        },
+    },
+}
+
+
+def _load_class(name: str):
+    spec = importlib.util.spec_from_file_location(f"acac_shaping_{name}", SAMPLE_DIR / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return getattr(module, name)
+
+
+def register_shaping():
+    """サンプルの報酬クラスと、セミナーの係数のモデルを Factory に登録する。"""
+    from ASRCAISim1.common import addPythonClass
+    from ASRCAISim1.core import Factory
+
+    for model, spec in SHAPING_MODELS.items():
+        addPythonClass("Reward", spec["class"], _load_class(spec["class"]))
+        Factory.addDefaultModel("Reward", model, spec)
+
+
+def shaping_rewards_config() -> list[dict[str, str]]:
+    """Manager の ``Rewards`` に置く設定。"""
+    return [{"model": model, "target": "All"} for model in SHAPING_MODELS]
+
+
+def step_shaping(manager, teams) -> dict[str, float]:
+    """直前の1ステップの途中の報酬を陣営ごとに合計する。
+
+    陣営単位の報酬(TeamReward)は陣営名のキーを、機体単位の報酬(AgentReward)は Agent の fullName の
+    キーを陣営ごとに足して使う。TeamReward の ``reward`` には陣営の各 Agent のキーにも陣営の値が
+    複製されて入っているので(実測)、そちらは足さない。
+
+    Args:
+        manager: SimulationManager。
+        teams: 集計する陣営。
+
+    Returns:
+        陣営ごとの報酬。
+    """
+    from ASRCAISim1.core import TeamReward
+
+    from .worker import team_of
+
+    total = {team: 0.0 for team in teams}
+    for weak in manager.getRewardGenerators():
+        generator = weak() if callable(weak) else weak
+        team_level = isinstance(generator, TeamReward)
+        for key, value in generator.reward.items():
+            if team_level:
+                if key in total:
+                    total[key] += float(value)
+            elif ":" in key and team_of(key) in total:
+                total[team_of(key)] += float(value)
+    return total

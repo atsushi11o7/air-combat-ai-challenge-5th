@@ -17,7 +17,7 @@ SMALL = dict(d_model=32, num_heads=2, ffn_dim=64, encoder_layers=1, decoder_laye
 
 def _output(rewards=None, events=None, done=False):
     rewards = rewards or {}
-    events = events or {t: {"kills": 0, "losses": 0} for t in rewards}
+    events = events or {t: {"kills": 0, "losses": 0, "shaping": 0.0} for t in rewards}
     return StepOutput(obs={}, agent_done={}, done=done, rewards=rewards, events=events)
 
 
@@ -66,14 +66,16 @@ def test_shaping_reward_goes_to_previous_step():
     recorder = MatchRecorder(["Red"], shaping_weight=0.1)
     recorder.receive(_output({"Red": 0.0}))
     _record(recorder, "Red")
-    recorder.receive(_output({"Red": 0.0}, {"Red": {"kills": 2, "losses": 1}}))
+    recorder.receive(_output({"Red": 0.0}, {"Red": {"kills": 2, "losses": 1, "shaping": 1.0}}))
     _record(recorder, "Red")
     recorder.receive(_output({"Red": 0.0}))
     _record(recorder, "Red")
-    recorder.receive(_output({"Red": 0.4}, {"Red": {"kills": 0, "losses": 1}}, done=True))
+    events = {"Red": {"kills": 0, "losses": 1, "shaping": -1.0}}
+    recorder.receive(_output({"Red": 0.4}, events, done=True))
     trajectory = recorder.trajectories["Red"]
     assert trajectory.rewards == pytest.approx([0.1, 0.0, 0.3])
     assert (trajectory.kills, trajectory.losses) == (2, 2)
+    assert trajectory.shaping == pytest.approx(0.0)
     # 報酬を付けたステップで GAE を計算した値になる
     advantages, _ = gae(np.array(trajectory.rewards), np.zeros(3), gamma=0.9, lam=1.0)
     np.testing.assert_allclose(advantages, [0.1 + 0.81 * 0.3, 0.9 * 0.3, 0.3])

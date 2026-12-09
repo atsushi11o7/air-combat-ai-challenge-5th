@@ -22,8 +22,9 @@ class Trajectory:
         values: 各ステップの、行動を選んだときの価値。
         rewards: 各ステップの行動から次の観測までの報酬。
         complete: 試合が最後まで終わったか。ワーカーが落ちた試合などは False のまま。
-        kills: 試合を通して撃墜した敵の戦闘機の数(ログ用。途中の報酬はこれに重みを掛けたもの)。
+        kills: 試合を通して撃墜した敵の戦闘機の数(ログ用)。
         losses: 試合を通して撃墜された自陣営の戦闘機の数(ログ用)。
+        shaping: 試合を通した途中の報酬の合計(重みを掛ける前。ログ用)。
     """
 
     observations: list[dict] = field(default_factory=list)
@@ -35,6 +36,7 @@ class Trajectory:
     complete: bool = False
     kills: int = 0
     losses: int = 0
+    shaping: float = 0.0
 
     def __len__(self) -> int:
         return len(self.rewards)

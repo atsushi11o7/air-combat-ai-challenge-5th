@@ -34,20 +34,23 @@ ANCHOR = "anchor"
 POOL = "pool"
 
 
-def shaping_weight(initial: float, decay_updates: int, update: int) -> float:
-    """途中の報酬の重み。initial から decay_updates 回の更新で直線的に0にする。
+def shaping_weight(weight: float, decay_updates: int | None, update: int) -> float:
+    """途中の報酬の重み。
 
     Args:
-        initial: 最初の重み。
-        decay_updates: 0になるまでの更新の回数。0以下なら最初から0。
+        weight: 最初の重み。
+        decay_updates: None なら重みを weight のまま変えない。指定すると weight から
+            decay_updates 回の更新で直線的に0にする(0以下なら最初から0)。
         update: これまでの更新の回数。
 
     Returns:
         重み。
     """
+    if decay_updates is None:
+        return weight
     if decay_updates <= 0:
         return 0.0
-    return initial * max(0.0, 1.0 - update / decay_updates)
+    return weight * max(0.0, 1.0 - update / decay_updates)
 
 
 def explained_variance(batch: Batch) -> float:
@@ -69,17 +72,21 @@ def _git_commit() -> str:
 
 
 def load_initial_model(path: Path, device: torch.device) -> tuple[PolicyNetwork, dict]:
-    """BC のチェックポイントから、Critic を足したネットワークを作る。
+    """BC か PPO のチェックポイントから、Critic を持つネットワークを作る。
+
+    BC のチェックポイントには Critic がないので、Critic は初期値のまま足す。PPO のチェックポイント
+    (best.pt など)なら Critic も読む。途中の報酬ありの学習の結果から、途中の報酬なしの学習を
+    始めるときに使う。
 
     Args:
-        path: BC のチェックポイント。
+        path: BC か PPO のチェックポイント。
         device: 置くデバイス。
 
     Returns:
-        ネットワークと、BC の重み(L2 の罰の基準。Critic のパラメータは含まない)。
+        ネットワークと、読み込んだ Actor の重み(L2 の罰の基準。Critic のパラメータは含まない)。
 
     Raises:
-        ValueError: BC の重みに Actor の一部が欠けている場合。
+        ValueError: チェックポイントに Actor の一部が欠けている場合。
     """
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     config = ModelConfig(**{**checkpoint["model_config"], "privileged_dims": PRIVILEGED_DIMS})
@@ -92,7 +99,9 @@ def load_initial_model(path: Path, device: torch.device) -> tuple[PolicyNetwork,
         raise ValueError(f"BC の重みが合わない: 欠け {missing}、余り {unexpected}")
     model.to(device)
     reference = {
-        n: p.detach().clone() for n, p in model.named_parameters() if n in checkpoint["state_dict"]
+        n: p.detach().clone()
+        for n, p in model.named_parameters()
+        if n in checkpoint["state_dict"] and n not in critic
     }
     return model, reference
 
@@ -130,6 +139,8 @@ def _collect_metrics(collected) -> dict[str, float]:
     trajectories = collected.trajectories
     metrics["kills_per_match"] = float(np.mean([t.kills for t in trajectories]))
     metrics["losses_per_match"] = float(np.mean([t.losses for t in trajectories]))
+    # 重みを掛ける前の途中の報酬(重みが0の更新では計算しないので0)
+    metrics["shaping_per_match"] = float(np.mean([t.shaping for t in trajectories]))
     metrics["steps_per_match"] = float(np.mean([len(t) for t in trajectories]))
     metrics["elapsed_per_match"] = float(np.mean([r["elapsed"] for r in collected.results]))
     metrics["failures"] = collected.failures
@@ -231,7 +242,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     with VecEnv(config["num_workers"]) as env:
         while update < config["updates"]:
             start = time.time()
-            weight = shaping_weight(shaping["initial"], shaping["decay_updates"], update)
+            weight = shaping_weight(shaping["weight"], shaping.get("decay_updates"), update)
             opponents = league.opponents(config["matches_per_update"], rng)
             collected = collect(
                 env,
@@ -330,6 +341,7 @@ def _format(r: dict[str, Any]) -> str:
     text = (
         f"[{r['update']}] {r['phase']} {r['samples']} 件 {scores} "
         f"撃墜 {r['kills_per_match']:.2f} 被撃墜 {r['losses_per_match']:.2f} "
+        f"途中の報酬 {r['shaping_per_match']:.2f}×{r['shaping_weight']:g} "
         f"価値 {r['value_loss']:.4f} EV {r['explained_variance']:.2f}"
     )
     if r["phase"] == "ppo":

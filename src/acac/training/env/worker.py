@@ -16,6 +16,7 @@ from ..paths import COMMON_DIR
 from .players import PLAYERS
 from .privileged import build_privileged, fighters_alive
 from .score import TEAMS, episode_scores
+from .shaping import register_shaping, shaping_rewards_config, step_shaping
 
 
 def _import_simulator():
@@ -44,6 +45,10 @@ def team_of(agent_name: str) -> str:
     return agent_name.split("_", 1)[0]
 
 
+def _empty_pending() -> dict[str, float]:
+    return {"reward": 0.0, "kills": 0, "losses": 0, "shaping": 0.0}
+
+
 @dataclass
 class StepOutput:
     """ワーカーが1回の reset / step で返すもの。
@@ -56,9 +61,9 @@ class StepOutput:
         result: 試合の終了時だけ入る。
         rewards: 陣営ごとの、前回その陣営に返してから今回までの報酬。試合の終了時に
             「得点 − 0.5」が入り、途中は0。観測のある陣営(試合の終了時は remote の全陣営)だけ。
-        events: 陣営ごとの、前回その陣営に返してから今回までの ``kills``(敵の戦闘機が減った数)と
-            ``losses``(自陣営の戦闘機が減った数)。途中の報酬は学習側でこれに重みを掛けて作る。
-            rewards と同じ陣営だけ。
+        events: 陣営ごとの、前回その陣営に返してから今回までの ``kills``(敵の戦闘機が減った数)、
+            ``losses``(自陣営の戦闘機が減った数)と ``shaping``(途中の報酬。shaping.py)。
+            途中の報酬は学習側で ``shaping`` に重みを掛けて rewards に足す。rewards と同じ陣営だけ。
         privileged: reset で privileged=True にしたとき、観測のある remote の陣営ごとの特権情報
             (privileged.build_privileged の形)。試合の終了時は入らない。
     """
@@ -69,7 +74,7 @@ class StepOutput:
     spaces: dict[str, tuple[Any, Any]] | None = None
     result: dict[str, Any] | None = None
     rewards: dict[str, float] = field(default_factory=dict)
-    events: dict[str, dict[str, int]] = field(default_factory=dict)
+    events: dict[str, dict[str, float]] = field(default_factory=dict)
     privileged: dict[str, dict] | None = None
 
 
@@ -85,6 +90,7 @@ class Worker:
         from ..bc.recorder import BCRecorder
 
         addPythonClass("Callback", "BCRecorder", BCRecorder)
+        register_shaping()
         for player in PLAYERS.values():
             model = "Agent_" + player.model_id
             addPythonClass("Agent", model, player.agent_class())
@@ -116,7 +122,7 @@ class Worker:
         self.warmed_up = False
         self.with_privileged = False
 
-    def _apply_card(self, card, record: bool):
+    def _apply_card(self, card, record: bool, shaping: bool = False):
         """対戦カードを環境の設定に反映する。
 
         src/fight.py の managerConfigReplacer / factoryConfigReplacer と同じ置き換えをする。
@@ -124,6 +130,9 @@ class Worker:
         Args:
             card: 対戦カード。
             record: BC の教師データを記録するか。
+            shaping: 途中の報酬(shaping.py)を計算するか。計算すると1ステップが約3割遅くなり、
+                シミュレータ内部の乱数の進み方も変わるので、同じカードでも計算しない場合と違う試合になる
+                (実測)。
         """
         from ASRCAISim1.core import nljson
 
@@ -132,6 +141,7 @@ class Worker:
         # reset(seed=...) で渡した seed は、その後の再設定で設定の seed に上書きされる
         # (SimulationManager の reset → reconfigure、初回は configure も)。設定にも対戦カードの seed を入れる
         manager_config["seed"] = card["seed"]
+        manager_config["Rewards"] = shaping_rewards_config() if shaping else []
         # 設定の変更は JSON Merge Patch を重ねて予約されるので(requestReconfigure)、null で Logger を
         # 消すことはできない。そこで BCRecorder は常に置き、記録しない試合は enabled で止める。
         # 記録の有無でシミュレータの構成が変わらないようにする意味もある
@@ -159,6 +169,7 @@ class Worker:
         record: bool = False,
         record_to: str | None = None,
         privileged: bool = False,
+        shaping: bool = False,
     ) -> StepOutput:
         """対戦カードの試合を始める。
 
@@ -169,6 +180,7 @@ class Worker:
             record_to: 指定すると記録し、試合の終了時にこのパスに保存する。試合 ID は
                 ``card["match_id"]``。
             privileged: remote の陣営の観測と一緒に特権情報も返すか。
+            shaping: 途中の報酬を計算して events の ``shaping`` に入れるか。計算しないときは0。
 
         Returns:
             remote の陣営の最初の観測と、観測・行動の空間。
@@ -181,10 +193,10 @@ class Worker:
             # 新しいワーカーの最初の reset だけ、シミュレータ内部の乱数の進み方が違い、同じカードでも
             # 2回目以降の reset と違う試合になる(センサの誤差など。実測)。記録せずに捨ての reset を
             # 1回挟み、その後に本番の設定を当てる
-            self._apply_card(card, record=False)
+            self._apply_card(card, record=False, shaping=shaping)
             self.env.reset(seed=card["seed"])
             self.warmed_up = True
-        self._apply_card(card, record)
+        self._apply_card(card, record, shaping)
         self.policies = {}
         for team, name in card["players"].items():
             player = PLAYERS[name]
@@ -202,7 +214,7 @@ class Worker:
         self.steps = 0
         self._begin_scoring()
         self.alive = fighters_alive(self.env.manager)
-        self.pending = {t: {"reward": 0.0, "kills": 0, "losses": 0} for t in self.remote}
+        self.pending = {t: _empty_pending() for t in self.remote}
         output = self._advance(None)
         output.spaces = {k: v for k, v in self.spaces.items() if team_of(k) in self.remote}
         return output
@@ -258,6 +270,8 @@ class Worker:
             self.obs, self.rewards, terminated, truncated, self.infos = self.env.step(actions)
             self.steps += 1
             self._count_events()
+            for team, value in step_shaping(self.env.manager, self.remote).items():
+                self.pending[team]["shaping"] += value
             self.dones = {k: terminated.get(k, False) or truncated.get(k, False) for k in self.obs}
             if terminated.get("__all__") or truncated.get("__all__"):
                 remote_obs = {k: o for k, o in self.obs.items() if team_of(k) in self.remote}
@@ -288,8 +302,8 @@ class Worker:
         for team in teams:
             pending = self.pending[team]
             output.rewards[team] = pending["reward"]
-            output.events[team] = {"kills": pending["kills"], "losses": pending["losses"]}
-            self.pending[team] = {"reward": 0.0, "kills": 0, "losses": 0}
+            output.events[team] = {k: pending[k] for k in ("kills", "losses", "shaping")}
+            self.pending[team] = _empty_pending()
         if self.with_privileged and not output.done:
             output.privileged = {t: build_privileged(self.env.manager, t) for t in teams}
         return output
@@ -369,7 +383,7 @@ class Worker:
 def run_worker(conn):
     """子プロセスの入口。メッセージを受けて Worker を動かし、結果を返す。
 
-    受けるメッセージは ("reset", card, remote, record_to, privileged) / ("step", actions) /
+    受けるメッセージは ("reset", card, remote, record_to, privileged, shaping) / ("step", actions) /
     ("close",)。
     返すメッセージは ("ok", StepOutput) か ("error", traceback)。エラーの後は終了する。
 
@@ -382,10 +396,11 @@ def run_worker(conn):
         message = conn.recv()
         try:
             if message[0] == "reset":
-                card, remote, record_to, privileged = message[1:]
-                conn.send(
-                    ("ok", worker.reset(card, remote, record_to=record_to, privileged=privileged))
+                card, remote, record_to, privileged, shaping = message[1:]
+                output = worker.reset(
+                    card, remote, record_to=record_to, privileged=privileged, shaping=shaping
                 )
+                conn.send(("ok", output))
             elif message[0] == "step":
                 conn.send(("ok", worker.step(message[1])))
             elif message[0] == "close":

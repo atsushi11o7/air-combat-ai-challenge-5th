@@ -142,6 +142,43 @@ def test_worker_returns_rewards_events_and_privileged(worker):
     assert total["kills"] == 4 - result["alive"]["Blue"]
 
 
+def _play_out(worker, card, **kwargs):
+    output = worker.reset(card, remote=["Red"], **kwargs)
+    action = {"motion": np.zeros((4, 2), dtype=np.float32), "target": np.zeros(4, dtype=int)}
+    shaping = 0.0
+    while True:
+        shaping += output.events["Red"]["shaping"]
+        if output.done:
+            return shaping
+        output = worker.step({name: action for name in output.obs})
+
+
+def test_worker_sums_shaping_rewards_per_team(worker):
+    from ASRCAISim1.core import TeamReward
+
+    card = MatchMaker(2).make({"Blue": "benchmark_fixed", "Red": "token"})
+    shaping = _play_out(worker, card, shaping=True)
+    # 試合を通した合計は、報酬ごとの累計(陣営単位は陣営のキー、機体単位は Red の Agent のキー)と一致する
+    expected = 0.0
+    generators = [w() for w in worker.env.manager.getRewardGenerators()]
+    assert sorted(g.getFactoryModelName() for g in generators) == [
+        "SeminarShaping01",
+        "SeminarShaping02",
+    ]
+    for generator in generators:
+        totals = dict(generator.totalReward)
+        if isinstance(generator, TeamReward):
+            expected += totals["Red"]
+        else:
+            expected += sum(v for k, v in totals.items() if k.startswith("Red_"))
+    assert shaping != 0.0
+    assert shaping == pytest.approx(expected)
+
+    # 次の試合で計算をやめると、報酬は置かれず0になる
+    assert _play_out(worker, card) == 0.0
+    assert not list(worker.env.manager.getRewardGenerators())
+
+
 def test_worker_omits_privileged_by_default(worker):
     card = MatchMaker(3).make({"Blue": "benchmark_fixed", "Red": "token"})
     output = worker.reset(card, remote=["Red"])

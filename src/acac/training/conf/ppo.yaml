@@ -2,7 +2,8 @@
 # 続きから再開するときは resume=<実行ディレクトリ>(その中の last.pt から再開し、同じ場所に書く)
 name: debug
 resume: null
-# 初期値にする BC のチェックポイント(anchor にもする)
+# 初期値にするチェックポイント(anchor と、L2 の罰の基準にもする)。BC のほか、PPO の best.pt も
+# 指定できる(途中の報酬ありの学習の結果から、途中の報酬なしの学習を始めるときなど)
 init: ${acac_interim:}/bc/yaw21_w10/20261209-033040/best.pt
 seed: 0
 device: cuda
@@ -28,10 +29,12 @@ warmup:
   updates: 5
   lr: 3.0e-4
   update: {}
-# 途中の報酬(撃墜 +w、被撃墜 -w)。initial: 0 で試合の得点だけになる
+# 途中の報酬(初級セミナー教材の SeminarShaping01 / 02。training/env/shaping.py)に掛ける重み。
+# 試合の得点(±0.5)との比をセミナー(勝敗 ±2)と揃えて 0.25。weight: 0 で試合の得点だけになる。
+# decay_updates: null なら重みを変えない。数を指定すると、その回数の更新で直線的に0にする
 shaping:
-  initial: 0.05
-  decay_updates: 100
+  weight: 0.25
+  decay_updates: null
 league:
   self_play: 0.5
   pool: 0.3
