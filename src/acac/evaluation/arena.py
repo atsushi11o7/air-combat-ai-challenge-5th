@@ -12,6 +12,7 @@ import argparse
 import json
 import time
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -78,6 +79,7 @@ def run_matches(
     seed: int,
     log=print,
     max_wait: float = 0.005,
+    env: VecEnv | None = None,
 ) -> list[dict[str, Any]]:
     """2つの player の試合を、陣営を入れ替えながら並列に回す。
 
@@ -89,6 +91,8 @@ def run_matches(
         seed: 対戦カードの seed。
         log: 途中経過を出す関数。
         max_wait: 観測をまとめるとき、最初の1件が届いてから待つ秒数の上限。
+        env: 使い回すワーカー(PPO の学習中の評価など)。None なら num_workers 個を起動して、終わったら
+            閉じる。渡したときは num_workers を使わない。
 
     Returns:
         試合ごとの結果。player が付いた陣営を "side" として足したもの。
@@ -120,7 +124,8 @@ def run_matches(
     steps: dict[int, int] = {}
     failures = 0
 
-    with VecEnv(min(num_workers, num_matches)) as env:
+    context = nullcontext(env) if env is not None else VecEnv(min(num_workers, num_matches))
+    with context as env:
 
         def start(index):
             running[index] = pending.pop()
@@ -128,7 +133,7 @@ def run_matches(
             steps[index] = 0
             env.reset(index, running[index], remote=sorted(policies_of(running[index])))
 
-        for index in range(env.num_workers):
+        for index in range(min(env.num_workers, len(pending))):
             start(index)
         while running:
             requests = []
