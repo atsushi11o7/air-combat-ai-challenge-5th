@@ -187,3 +187,39 @@ def test_worker_omits_privileged_by_default(worker):
     output = worker.reset(card, remote=["Red"])
     assert output.privileged is None
     assert output.rewards == {"Red": 0.0}
+
+
+class _FakeReward:
+    def __init__(self, model):
+        self.model = model
+        self.reward = {}
+        self.totalReward = {}
+
+    def getFactoryModelName(self):
+        return self.model
+
+
+class _FakeManager:
+    def __init__(self, generators):
+        self.generators = generators
+
+    def getRewardGenerators(self):
+        return [lambda g=g: g for g in self.generators]
+
+
+def test_shaping_counts_stale_agent_reward_once():
+    from acac.training.env.shaping import shaping_delta, shaping_totals
+
+    agent = "Red_token:Agent_token:Policy_token"
+    generator = _FakeReward("SeminarShaping02")
+    manager = _FakeManager([generator])
+    previous = shaping_totals(manager, ["Red"])
+    # 全機が撃墜されたステップに命中の +0.1。その後は reward がリセットされずに残るが、累計は増えない
+    generator.reward = {agent: 0.1}
+    generator.totalReward = {agent: 0.1}
+    counted = 0.0
+    for _ in range(100):
+        current = shaping_totals(manager, ["Red"])
+        counted += sum(shaping_delta(previous, current)["Red"].values())
+        previous = current
+    assert counted == pytest.approx(0.1)

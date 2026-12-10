@@ -16,7 +16,7 @@ from ..paths import COMMON_DIR
 from .players import PLAYERS
 from .privileged import build_privileged, fighters_alive
 from .score import TEAMS, episode_scores
-from .shaping import register_shaping, shaping_rewards_config, step_shaping
+from .shaping import register_shaping, shaping_delta, shaping_rewards_config, shaping_totals
 
 
 def _import_simulator():
@@ -215,6 +215,7 @@ class Worker:
         self.steps = 0
         self._begin_scoring()
         self.alive = fighters_alive(self.env.manager)
+        self.shaping_totals = shaping_totals(self.env.manager, self.remote)
         self.pending = {t: _empty_pending() for t in self.remote}
         output = self._advance(None)
         output.spaces = {k: v for k, v in self.spaces.items() if team_of(k) in self.remote}
@@ -271,7 +272,10 @@ class Worker:
             self.obs, self.rewards, terminated, truncated, self.infos = self.env.step(actions)
             self.steps += 1
             self._count_events()
-            for team, terms in step_shaping(self.env.manager, self.remote).items():
+            totals = shaping_totals(self.env.manager, self.remote)
+            step = shaping_delta(self.shaping_totals, totals)
+            self.shaping_totals = totals
+            for team, terms in step.items():
                 pending = self.pending[team]
                 for model, value in terms.items():
                     pending["shaping"] += value
