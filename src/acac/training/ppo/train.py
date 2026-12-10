@@ -211,6 +211,56 @@ def evaluate(
     }
 
 
+def _passes_promotion(scores: dict[str, float], eval_config: dict[str, Any]) -> bool:
+    """評価の平均得点が昇格の条件を満たすか。best がまだないときは anchor を best とみなす。"""
+    vs_best = scores.get("best", scores[ANCHOR])
+    return (
+        vs_best >= eval_config["promote_vs_best"]
+        and scores[ANCHOR] >= eval_config["promote_vs_anchor"]
+    )
+
+
+def _decide_promotion(
+    env: VecEnv,
+    model: PolicyNetwork,
+    targets: dict[str, Entrant | str],
+    scores: dict[str, float],
+    eval_config: dict[str, Any],
+    device,
+    log,
+    update: int,
+) -> tuple[bool, dict[str, dict[str, Any]] | None]:
+    """昇格させるかを決める。
+
+    評価の試合数が少ないと平均得点のぶれが大きく、実力が届かなくても条件を超えることがある。
+    ``confirm_matches`` を指定したときは、評価で条件を満たしたら、best と anchor を相手に別のカード
+    (seed + 1)のその試合数で確かめ直し、その結果で決める。
+
+    Args:
+        env: ワーカー。
+        model: 今のモデル。
+        targets: 評価の相手。
+        scores: 評価の相手ごとの平均得点。
+        eval_config: 設定の ``eval``。
+        device: 推論のデバイス。
+        log: 途中経過を出す関数。
+        update: 何回目の更新か(ログ用)。
+
+    Returns:
+        昇格させるかと、確かめ直したときはその集計(``evaluate`` の形。しなければ None)。
+    """
+    if not _passes_promotion(scores, eval_config):
+        return False, None
+    confirm_matches = eval_config.get("confirm_matches")
+    if not confirm_matches:
+        return True, None
+    rivals = {k: v for k, v in targets.items() if k in ("best", ANCHOR)}
+    confirm = evaluate(env, model, rivals, confirm_matches, eval_config["seed"] + 1, device)
+    confirm_scores = {name: s["mean_score"] for name, s in confirm.items()}
+    log(f"[確認 {update}] " + " ".join(f"{n} {s:.3f}" for n, s in confirm_scores.items()))
+    return _passes_promotion(confirm_scores, eval_config), confirm
+
+
 def _quiet(_message: str):
     pass
 
@@ -351,13 +401,13 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                     env, model, targets, config["eval"]["matches"], config["eval"]["seed"], device
                 )
                 scores = {name: s["mean_score"] for name, s in summaries.items()}
-                vs_best = scores.get("best", scores[ANCHOR])
-                promoted = (
-                    vs_best >= config["eval"]["promote_vs_best"]
-                    and scores[ANCHOR] >= config["eval"]["promote_vs_anchor"]
+                promoted, confirm = _decide_promotion(
+                    env, model, targets, scores, config["eval"], device, log, update
                 )
+                if confirm is not None:
+                    result["confirm"] = confirm
                 if promoted:
-                    promoted_snapshot = _snapshot(model, update, eval=summaries)
+                    promoted_snapshot = _snapshot(model, update, eval=summaries, confirm=confirm)
                     path = out_dir / f"best-u{update:05d}.pt"
                     best = {"path": str(path), "update": update}
                     best_entrant = _frozen(model, "best", device)

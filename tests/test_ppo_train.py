@@ -8,6 +8,7 @@ import torch
 
 from acac.models.network import ModelConfig, PolicyNetwork
 from acac.policies.neural import NeuralPolicy
+from acac.training.ppo import train
 from acac.training.ppo.league import League, LeagueConfig, _counts
 from acac.training.ppo.rollout import SELF_PLAY
 from acac.training.ppo.train import load_initial_model, run, shaping_weight
@@ -179,3 +180,54 @@ def test_training_loop_warms_up_resumes_and_evaluates(tmp_path):
         not torch.equal(state["state_dict"][name], param) for name, param in bc.state_dict().items()
     )
     assert len((out_dir / "commit.txt").read_text().splitlines()) == 3
+
+
+_EVAL = {"promote_vs_best": 0.55, "promote_vs_anchor": 0.6, "seed": 1, "confirm_matches": 64}
+
+
+def _fake_evaluate(monkeypatch, scores):
+    calls = []
+
+    def evaluate(env, model, opponents, num_matches, seed, device):
+        calls.append((sorted(opponents), num_matches, seed))
+        return {name: {"mean_score": scores[name]} for name in opponents}
+
+    monkeypatch.setattr(train, "evaluate", evaluate)
+    return calls
+
+
+def _decide(scores, eval_config=_EVAL, targets=("anchor", "benchmark_fixed")):
+    return train._decide_promotion(
+        None, None, dict.fromkeys(targets), scores, eval_config, "cpu", lambda _: None, 10
+    )
+
+
+def test_promotion_is_not_confirmed_when_quick_eval_fails(monkeypatch):
+    calls = _fake_evaluate(monkeypatch, {})
+    assert _decide({"anchor": 0.59, "benchmark_fixed": 0.9}) == (False, None)
+    assert calls == []
+
+
+def test_promotion_is_confirmed_against_best_and_anchor_with_other_cards(monkeypatch):
+    calls = _fake_evaluate(monkeypatch, {"best": 0.56, "anchor": 0.61})
+    promoted, confirm = _decide(
+        {"best": 0.7, "anchor": 0.7, "benchmark_fixed": 0.5},
+        targets=("best", "anchor", "benchmark_fixed"),
+    )
+    assert promoted
+    assert set(confirm) == {"best", "anchor"}
+    assert calls == [(["anchor", "best"], 64, 2)]
+
+
+def test_promotion_is_rejected_when_confirmation_fails(monkeypatch):
+    _fake_evaluate(monkeypatch, {"anchor": 0.58})
+    promoted, confirm = _decide({"anchor": 0.65, "benchmark_fixed": 0.5})
+    assert not promoted
+    assert confirm["anchor"]["mean_score"] == 0.58
+
+
+def test_promotion_without_confirmation(monkeypatch):
+    calls = _fake_evaluate(monkeypatch, {})
+    eval_config = dict(_EVAL, confirm_matches=None)
+    assert _decide({"anchor": 0.6, "benchmark_fixed": 0.5}, eval_config) == (True, None)
+    assert calls == []
