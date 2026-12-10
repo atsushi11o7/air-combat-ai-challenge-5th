@@ -322,7 +322,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
         else Entrant("token", "best", NeuralPolicy.load(Path(best["path"]), device))
     )
 
-    learner = Learner(model, device)
+    learner = Learner(model, device, cuda_graphs=config.get("cuda_graphs", False))
     if resume:
         if "torch_rng" in state:
             torch.set_rng_state(state["torch_rng"])

@@ -108,9 +108,20 @@ def test_make_cards_alternates_sides_and_marks_learner_teams():
 # --- collect(シミュレータあり) ---
 
 
-def test_collect_records_complete_matches_consistent_with_training_path():
+@pytest.mark.parametrize(
+    "device, cuda_graphs",
+    [
+        ("cpu", False),
+        pytest.param(
+            "cuda",
+            True,
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU がない"),
+        ),
+    ],
+)
+def test_collect_records_complete_matches_consistent_with_training_path(device, cuda_graphs):
     torch.manual_seed(0)
-    model = PolicyNetwork(ModelConfig(**SMALL, privileged_dims=PRIVILEGED_DIMS))
+    model = PolicyNetwork(ModelConfig(**SMALL, privileged_dims=PRIVILEGED_DIMS)).to(device)
     frozen = NeuralPolicy(PolicyNetwork(ModelConfig(**SMALL)), "cpu")
     opponents = [
         "self",
@@ -118,7 +129,8 @@ def test_collect_records_complete_matches_consistent_with_training_path():
         Entrant("token", "frozen", frozen),
     ]
     with VecEnv(3) as env:
-        collected = collect(env, Learner(model, "cpu"), opponents, seed=0, log=lambda _: None)
+        learner = Learner(model, device, cuda_graphs=cuda_graphs)
+        collected = collect(env, learner, opponents, seed=0, log=lambda _: None)
     assert collected.failures == 0
     assert len(collected.results) == 3
     # 自己対戦は両陣営、それ以外は学習中のモデルの陣営だけ
@@ -134,7 +146,7 @@ def test_collect_records_complete_matches_consistent_with_training_path():
         assert all(r == 0.0 for r in t.rewards[:-1])
 
     # 学習時の経路で計算し直した log prob と価値が、集めたときの値と一致する
-    batch, dropped = build_batch(collected.trajectories, gamma=0.999, lam=1.0)
+    batch, dropped = build_batch(collected.trajectories, gamma=0.999, lam=1.0, device=device)
     assert dropped == 0
     model.eval()
     with torch.no_grad():

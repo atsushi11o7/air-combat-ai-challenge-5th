@@ -17,6 +17,7 @@ from ..env.score import TEAMS
 from ..env.vec_env import VecEnv
 from ..env.worker import StepOutput, team_of
 from .buffer import Trajectory, stack_tree
+from .graphed import GraphedForward
 
 SELF_PLAY = "self"
 LEARNER_PLAYER = "token"
@@ -104,14 +105,20 @@ class Learner:
     Args:
         model: Critic を持つネットワーク。
         device: 推論に使うデバイス。
+        cuda_graphs: forward を CUDA Graphs で記録して再生するか(graphed.py)。CUDA のときだけ効く。
     """
 
-    def __init__(self, model: PolicyNetwork, device: torch.device | str):
+    def __init__(self, model: PolicyNetwork, device: torch.device | str, cuda_graphs: bool = False):
         # train / eval は推論のたびには切り替えない(全モジュールを辿るので遅い)。collect の最初に
         # eval にし、ppo_update / value_warmup が train に戻す。このネットワークには dropout も
         # BatchNorm もないので出力はどちらでも同じだが、Transformer は eval のときだけ速い経路を使う
         self.model = model
         self.device = torch.device(device)
+        self.graphed = (
+            GraphedForward(model, self.device)
+            if cuda_graphs and self.device.type == "cuda"
+            else None
+        )
 
     @torch.no_grad()
     def act(self, observations: list[dict], privileged: list[dict]) -> list[dict[str, Any]]:
@@ -127,8 +134,11 @@ class Learner:
         """
         if not observations:
             return []
-        obs = collate(observations, self.device)
-        out = self.model(obs, stack_tree(privileged, self.device))
+        if self.graphed is not None:
+            obs, out = self.graphed(observations, privileged)
+        else:
+            obs = collate(observations, self.device)
+            out = self.model(obs, stack_tree(privileged, self.device))
         action = sample(out)
         logp = log_prob(out, action, obs["fighter_valid"]).cpu().numpy()
         value = out.value.cpu().numpy()

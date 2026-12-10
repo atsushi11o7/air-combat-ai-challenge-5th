@@ -43,6 +43,8 @@ league:
   pool: 0.3
   anchor: 0.2
   pool_size: 20
+# 収集の推論の forward を CUDA Graphs で記録して再生する(training/ppo/graphed.py)
+cuda_graphs: true
 snapshot_every: 10
 eval:
   every: 10
