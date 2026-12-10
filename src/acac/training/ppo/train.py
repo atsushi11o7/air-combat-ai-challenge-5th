@@ -7,6 +7,7 @@
 """
 
 import copy
+import gc
 import json
 import logging
 import subprocess
@@ -126,6 +127,17 @@ def _opponent_kind(label: str) -> str:
     if label == SELF_PLAY:
         return SELF_PLAY
     return ANCHOR if label == ANCHOR else POOL
+
+
+def _rss_gb() -> float:
+    """このプロセスの今の RSS(GB)。読めなければ NaN。"""
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024**2
+    except OSError:
+        pass
+    return float("nan")
 
 
 def _collect_metrics(collected) -> dict[str, float]:
@@ -312,8 +324,13 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 "collect_seconds": collect_end - start,
                 "batch_seconds": batch_end - collect_end,
                 "update_seconds": update_end - batch_end,
+                # 記録を手放す前のメインプロセスの RSS(GB)
+                "rss_gb": _rss_gb(),
             }
-            del batch
+            # 次の収集・評価の間に前回の記録を持ち越さない(持ち越すとピークのメモリが約2倍になり、
+            # RAM 15GB の環境でメインプロセスが強制終了された)
+            del batch, collected
+            gc.collect()
 
             save_start = time.perf_counter()
             if update % config["snapshot_every"] == 0:

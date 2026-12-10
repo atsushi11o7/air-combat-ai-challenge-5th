@@ -15,7 +15,8 @@ lam: 1.0
 lr: 1.0e-5
 update:
   epochs: 4
-  minibatch_size: 4096
+  # 4096 では逆伝播のために保持する値だけで約8.5GB になり、GPU(16GB)がほぼ埋まった
+  minibatch_size: 2048
   grad_clip: 1.0
 loss:
   clip: 0.2
