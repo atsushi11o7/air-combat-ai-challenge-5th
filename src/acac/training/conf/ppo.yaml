@@ -7,7 +7,8 @@ resume: null
 init: ${acac_interim:}/bc/yaw21_w10/20261209-033040/best.pt
 seed: 0
 device: cuda
-num_workers: 16
+# 物理8コアで、収集が最も速かった数(16: 772、20: 849、24: 844 steps/s。実測)
+num_workers: 20
 # 1つのワーカーで続けて回す試合数の上限(ワーカーのメモリが1試合ごとに約3MB 増え続けるので作り直す)
 worker_max_matches: 20
 updates: 1000
@@ -49,7 +50,7 @@ snapshot_every: 10
 eval:
   every: 10
   # ワーカー数と同じにすると1巡で終わる(平均得点の標準誤差 約0.02)
-  matches: 16
+  matches: 20
   # 昇格の条件を満たしたら、別のカード(seed + 1)のこの試合数で確かめ直す。null なら確かめない
   confirm_matches: 64
   # 評価のカードは毎回同じにする
