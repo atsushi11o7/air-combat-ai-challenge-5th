@@ -46,7 +46,7 @@ def team_of(agent_name: str) -> str:
 
 
 def _empty_pending() -> dict[str, float]:
-    return {"reward": 0.0, "kills": 0, "losses": 0, "shaping": 0.0}
+    return {"reward": 0.0, "kills": 0, "losses": 0, "shaping": 0.0, "shaping_terms": {}}
 
 
 @dataclass
@@ -62,8 +62,9 @@ class StepOutput:
         rewards: 陣営ごとの、前回その陣営に返してから今回までの報酬。試合の終了時に
             「得点 − 0.5」が入り、途中は0。観測のある陣営(試合の終了時は remote の全陣営)だけ。
         events: 陣営ごとの、前回その陣営に返してから今回までの ``kills``(敵の戦闘機が減った数)、
-            ``losses``(自陣営の戦闘機が減った数)と ``shaping``(途中の報酬。shaping.py)。
-            途中の報酬は学習側で ``shaping`` に重みを掛けて rewards に足す。rewards と同じ陣営だけ。
+            ``losses``(自陣営の戦闘機が減った数)、``shaping``(途中の報酬。shaping.py)と
+            ``shaping_terms``(``shaping`` の報酬のモデルごとの内訳。ログ用)。途中の報酬は学習側で
+            ``shaping`` に重みを掛けて rewards に足す。rewards と同じ陣営だけ。
         privileged: reset で privileged=True にしたとき、観測のある remote の陣営ごとの特権情報
             (privileged.build_privileged の形)。試合の終了時は入らない。
     """
@@ -74,7 +75,7 @@ class StepOutput:
     spaces: dict[str, tuple[Any, Any]] | None = None
     result: dict[str, Any] | None = None
     rewards: dict[str, float] = field(default_factory=dict)
-    events: dict[str, dict[str, float]] = field(default_factory=dict)
+    events: dict[str, dict[str, Any]] = field(default_factory=dict)
     privileged: dict[str, dict] | None = None
 
 
@@ -270,8 +271,13 @@ class Worker:
             self.obs, self.rewards, terminated, truncated, self.infos = self.env.step(actions)
             self.steps += 1
             self._count_events()
-            for team, value in step_shaping(self.env.manager, self.remote).items():
-                self.pending[team]["shaping"] += value
+            for team, terms in step_shaping(self.env.manager, self.remote).items():
+                pending = self.pending[team]
+                for model, value in terms.items():
+                    pending["shaping"] += value
+                    pending["shaping_terms"][model] = (
+                        pending["shaping_terms"].get(model, 0.0) + value
+                    )
             self.dones = {k: terminated.get(k, False) or truncated.get(k, False) for k in self.obs}
             if terminated.get("__all__") or truncated.get("__all__"):
                 remote_obs = {k: o for k, o in self.obs.items() if team_of(k) in self.remote}
@@ -302,7 +308,9 @@ class Worker:
         for team in teams:
             pending = self.pending[team]
             output.rewards[team] = pending["reward"]
-            output.events[team] = {k: pending[k] for k in ("kills", "losses", "shaping")}
+            output.events[team] = {
+                k: pending[k] for k in ("kills", "losses", "shaping", "shaping_terms")
+            }
             self.pending[team] = _empty_pending()
         if self.with_privileged and not output.done:
             output.privileged = {t: build_privileged(self.env.manager, t) for t in teams}

@@ -70,8 +70,8 @@ def shaping_rewards_config() -> list[dict[str, str]]:
     return [{"model": model, "target": "All"} for model in SHAPING_MODELS]
 
 
-def step_shaping(manager, teams) -> dict[str, float]:
-    """直前の1ステップの途中の報酬を陣営ごとに合計する。
+def step_shaping(manager, teams) -> dict[str, dict[str, float]]:
+    """直前の1ステップの途中の報酬を、陣営ごと・報酬のモデルごとに合計する。
 
     陣営単位の報酬(TeamReward)は陣営名のキーを、機体単位の報酬(AgentReward)は Agent の fullName の
     キーを陣営ごとに足して使う。TeamReward の ``reward`` には陣営の各 Agent のキーにも陣営の値が
@@ -82,20 +82,22 @@ def step_shaping(manager, teams) -> dict[str, float]:
         teams: 集計する陣営。
 
     Returns:
-        陣営ごとの報酬。
+        陣営ごとの、報酬のモデル名(``SHAPING_MODELS`` のキー)ごとの報酬。
     """
     from ASRCAISim1.core import TeamReward
 
     from .worker import team_of
 
-    total = {team: 0.0 for team in teams}
+    total = {team: {} for team in teams}
     for weak in manager.getRewardGenerators():
         generator = weak() if callable(weak) else weak
+        model = generator.getFactoryModelName()
         team_level = isinstance(generator, TeamReward)
         for key, value in generator.reward.items():
             if team_level:
-                if key in total:
-                    total[key] += float(value)
-            elif ":" in key and team_of(key) in total:
-                total[team_of(key)] += float(value)
+                team = key if key in total else None
+            else:
+                team = team_of(key) if ":" in key and team_of(key) in total else None
+            if team is not None:
+                total[team][model] = total[team].get(model, 0.0) + float(value)
     return total

@@ -141,8 +141,28 @@ def _collect_metrics(collected) -> dict[str, float]:
     trajectories = collected.trajectories
     metrics["kills_per_match"] = float(np.mean([t.kills for t in trajectories]))
     metrics["losses_per_match"] = float(np.mean([t.losses for t in trajectories]))
-    # 重みを掛ける前の途中の報酬(重みが0の更新では計算しないので0)
-    metrics["shaping_per_match"] = float(np.mean([t.shaping for t in trajectories]))
+    # 重みを掛ける前の途中の報酬(重みが0の更新では計算しないので0)。外れ値を追えるよう、
+    # 軌跡ごとの最小・最大、報酬のモデルごとの平均、大きさの上位の軌跡の内訳も残す
+    shaping = np.array([t.shaping for t in trajectories])
+    metrics["shaping_per_match"] = float(shaping.mean())
+    metrics["shaping_min"] = float(shaping.min())
+    metrics["shaping_max"] = float(shaping.max())
+    models = sorted({m for t in trajectories for m in t.shaping_terms})
+    for model in models:
+        metrics[f"shaping_{model}"] = float(
+            np.mean([t.shaping_terms.get(model, 0.0) for t in trajectories])
+        )
+    extremes = sorted(trajectories, key=lambda t: abs(t.shaping), reverse=True)[:3]
+    metrics["shaping_extremes"] = [
+        {
+            "shaping": t.shaping,
+            "terms": t.shaping_terms,
+            "steps": len(t),
+            "kills": t.kills,
+            "losses": t.losses,
+        }
+        for t in extremes
+    ]
     metrics["steps_per_match"] = float(np.mean([len(t) for t in trajectories]))
     metrics["elapsed_per_match"] = float(np.mean([r["elapsed"] for r in collected.results]))
     metrics["failures"] = collected.failures

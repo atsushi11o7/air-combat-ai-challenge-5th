@@ -147,7 +147,10 @@ def _play_out(worker, card, **kwargs):
     action = {"motion": np.zeros((4, 2), dtype=np.float32), "target": np.zeros(4, dtype=int)}
     shaping = 0.0
     while True:
-        shaping += output.events["Red"]["shaping"]
+        events = output.events["Red"]
+        shaping += events["shaping"]
+        # 内訳の合計は途中の報酬に一致する
+        assert sum(events["shaping_terms"].values()) == pytest.approx(events["shaping"])
         if output.done:
             return shaping
         output = worker.step({name: action for name in output.obs})

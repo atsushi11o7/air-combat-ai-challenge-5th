@@ -59,6 +59,8 @@ class MatchRecorder:
             trajectory.kills += events["kills"]
             trajectory.losses += events["losses"]
             trajectory.shaping += events["shaping"]
+            for model, value in events.get("shaping_terms", {}).items():
+                trajectory.shaping_terms[model] = trajectory.shaping_terms.get(model, 0.0) + value
             reward = output.rewards[team] + self.shaping_weight * events["shaping"]
             if trajectory.rewards:
                 trajectory.rewards[-1] += reward

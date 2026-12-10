@@ -66,7 +66,9 @@ def test_shaping_reward_goes_to_previous_step():
     recorder = MatchRecorder(["Red"], shaping_weight=0.1)
     recorder.receive(_output({"Red": 0.0}))
     _record(recorder, "Red")
-    recorder.receive(_output({"Red": 0.0}, {"Red": {"kills": 2, "losses": 1, "shaping": 1.0}}))
+    terms = {"SeminarShaping01": 1.5, "SeminarShaping02": -0.5}
+    events = {"Red": {"kills": 2, "losses": 1, "shaping": 1.0, "shaping_terms": terms}}
+    recorder.receive(_output({"Red": 0.0}, events))
     _record(recorder, "Red")
     recorder.receive(_output({"Red": 0.0}))
     _record(recorder, "Red")
@@ -76,6 +78,7 @@ def test_shaping_reward_goes_to_previous_step():
     assert trajectory.rewards == pytest.approx([0.1, 0.0, 0.3])
     assert (trajectory.kills, trajectory.losses) == (2, 2)
     assert trajectory.shaping == pytest.approx(0.0)
+    assert trajectory.shaping_terms == terms
     # 報酬を付けたステップで GAE を計算した値になる
     advantages, _ = gae(np.array(trajectory.rewards), np.zeros(3), gamma=0.9, lam=1.0)
     np.testing.assert_allclose(advantages, [0.1 + 0.81 * 0.3, 0.9 * 0.3, 0.3])

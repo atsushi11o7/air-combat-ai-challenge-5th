@@ -25,6 +25,7 @@ class Trajectory:
         kills: 試合を通して撃墜した敵の戦闘機の数(ログ用)。
         losses: 試合を通して撃墜された自陣営の戦闘機の数(ログ用)。
         shaping: 試合を通した途中の報酬の合計(重みを掛ける前。ログ用)。
+        shaping_terms: ``shaping`` の報酬のモデルごとの内訳(ログ用)。
     """
 
     observations: list[dict] = field(default_factory=list)
@@ -37,6 +38,7 @@ class Trajectory:
     kills: int = 0
     losses: int = 0
     shaping: float = 0.0
+    shaping_terms: dict[str, float] = field(default_factory=dict)
 
     def __len__(self) -> int:
         return len(self.rewards)

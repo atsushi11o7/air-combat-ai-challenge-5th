@@ -165,6 +165,13 @@ def test_training_loop_warms_up_resumes_and_evaluates(tmp_path):
     assert lines[0]["shaping_weight"] == pytest.approx(0.05)
     assert lines[2]["shaping_weight"] == 0.0
     assert all("return_std" in r and "value_rmse" in r for r in lines)
+    # 途中の報酬の外れ値を追うための記録
+    first = lines[0]
+    assert first["shaping_min"] <= first["shaping_per_match"] <= first["shaping_max"]
+    assert first["shaping_SeminarShaping01"] + first["shaping_SeminarShaping02"] == pytest.approx(
+        first["shaping_per_match"]
+    )
+    assert len(first["shaping_extremes"]) > 0
     state = torch.load(out_dir / "last.pt", weights_only=False)
     assert state["update"] == 4
     assert len(state["league"]["pool"]) == 4
