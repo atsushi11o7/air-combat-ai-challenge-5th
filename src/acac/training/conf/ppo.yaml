@@ -8,6 +8,8 @@ init: ${acac_interim:}/bc/yaw21_w10/20261209-033040/best.pt
 seed: 0
 device: cuda
 num_workers: 16
+# 1つのワーカーで続けて回す試合数の上限(ワーカーのメモリが1試合ごとに約3MB 増え続けるので作り直す)
+worker_max_matches: 20
 updates: 1000
 matches_per_update: 64
 gamma: 0.999

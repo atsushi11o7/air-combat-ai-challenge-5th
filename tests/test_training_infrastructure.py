@@ -61,6 +61,8 @@ def test_send_responses_keeps_step_on_send_failure():
 )
 def test_reset_message_passes_named_options(monkeypatch, options):
     env = vec_env.VecEnv.__new__(vec_env.VecEnv)
+    env.max_matches = None
+    env._matches = [0]
     env._send = Mock()
     card = {"seed": 123}
     remote = ["Blue"]
@@ -90,3 +92,30 @@ def test_reset_message_passes_named_options(monkeypatch, options):
     )
     conn.send.assert_called_with(("ok", fake_worker.reset.return_value))
     conn.close.assert_called_once()
+
+
+def _worker_reporting_pid(conn):
+    import os
+
+    conn.send(("ready", None))
+    while True:
+        message = conn.recv()
+        if message[0] == "close":
+            break
+        conn.send(("ok", os.getpid()))
+    conn.close()
+
+
+def test_worker_is_recycled_after_max_matches(monkeypatch):
+    monkeypatch.setattr(vec_env.rdseed_fix, "enable", lambda: None)
+    monkeypatch.setattr(vec_env, "_CONTEXT", get_context("spawn"))
+    monkeypatch.setattr(vec_env, "run_worker", _worker_reporting_pid)
+    pids = []
+    with vec_env.VecEnv(1, max_matches=2) as env:
+        for _ in range(5):
+            env.reset(0, {"seed": 0}, ["Blue"])
+            (received,) = env.receive()
+            pids.append(received.output)
+        assert (env.recycles, env.restarts) == (2, 0)
+    # 2試合ごとに別のプロセスになる
+    assert pids[0] == pids[1] != pids[2] == pids[3] != pids[4]

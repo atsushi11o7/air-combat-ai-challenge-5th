@@ -280,7 +280,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
             torch.cuda.set_rng_state(state["cuda_rng"], device)
     shaping = config["shaping"]
     result: dict[str, Any] = {}
-    with VecEnv(config["num_workers"]) as env:
+    with VecEnv(config["num_workers"], config.get("worker_max_matches", 20)) as env:
         while update < config["updates"]:
             start = time.perf_counter()
             weight = shaping_weight(shaping["weight"], shaping.get("decay_updates"), update)

@@ -37,14 +37,24 @@ class VecEnv:
 
     Args:
         num_workers: ワーカーの数。
+        max_matches: 1つのワーカーで続けて回す試合数の上限。超えると次の reset の前にワーカーを
+            作り直す。ワーカーは1試合ごとに約3MB ずつメモリが増え続けるので(原因は未特定。実測)、
+            長い学習で RAM を使い切らないようにする。None なら作り直さない。
+
+    Attributes:
+        restarts: 失敗したワーカーを作り直した回数。
+        recycles: 試合数の上限でワーカーを作り直した回数。
     """
 
-    def __init__(self, num_workers: int):
+    def __init__(self, num_workers: int, max_matches: int | None = 20):
         self.num_workers = num_workers
+        self.max_matches = max_matches
         self._processes: list[Any] = [None] * num_workers
         self._conns: list[Any] = [None] * num_workers
         self._waiting = [False] * num_workers
+        self._matches = [0] * num_workers
         self.restarts = 0
+        self.recycles = 0
         # AMD Zen 5 の RDSEED の不具合で reset が失敗するのを避ける(native/README.md)。
         # spawn で起動するワーカーは、ここで設定した LD_PRELOAD を引き継ぐ
         self.preload = rdseed_fix.enable()
@@ -96,9 +106,13 @@ class VecEnv:
         self._conns[index] = self._processes[index] = None
         self._waiting[index] = False
 
-    def _restart(self, index: int):
+    def _restart(self, index: int, recycle: bool = False):
         self._stop(index)
-        self.restarts += 1
+        if recycle:
+            self.recycles += 1
+        else:
+            self.restarts += 1
+        self._matches[index] = 0
         self._start(index)
         try:
             self._expect_ready(index)
@@ -131,6 +145,9 @@ class VecEnv:
             privileged: remote の陣営の観測と一緒に特権情報も返すか(PPO の Critic 用)。
             shaping: 途中の報酬を計算するか(PPO の報酬の整形用)。
         """
+        if self.max_matches is not None and self._matches[index] >= self.max_matches:
+            self._restart(index, recycle=True)
+        self._matches[index] += 1
         options = {
             "card": card,
             "remote": remote,
