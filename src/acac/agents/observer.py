@@ -55,17 +55,20 @@ class TokenObserver:
             ``obs_spec.observation_space()`` の形の観測。
         """
         self.local_crs = local_crs
+        # Agent の parents(Accessor)の observables は、読むたびに全体(約60KB の JSON)をコピーして
+        # 返す(1回 約0.25ms。実測)。この観測を作る間だけ、生存機ごとに1回読んだものを使い回す
+        observables = [p.observables if p.isAlive() else None for p in parents]
         motions = [
-            MotionState(p.observables["motion"]).transformTo(local_crs) if p.isAlive() else None
-            for p in parents
+            MotionState(o["motion"]).transformTo(local_crs) if o is not None else None
+            for o in observables
         ]
-        shared = self._shared(parents)
+        shared = self._shared(observables)
         missiles, flying = self._missiles(parents, shared, now)
         fighters = tuple(
-            self._fighter(p, m, flying[i])
-            for i, (p, m) in enumerate(zip(parents, motions, strict=True))
+            self._fighter(o, m, flying[i])
+            for i, (o, m) in enumerate(zip(observables, motions, strict=True))
         )
-        tracks = self._tracks(parents, motions, fighters)
+        tracks = self._tracks(parents, observables, motions, fighters)
         # 自弾の目標は、枠に入れた順の航跡と truth で照合する
         slot_of = {str(t.truth): j for j, t in enumerate(self.tracks)}
         missiles = tuple(Missile(**{**m, "target": slot_of.get(m["target"])}) for m in missiles)
@@ -80,18 +83,18 @@ class TokenObserver:
             escort=self._escort(shared),
             tracks=tracks,
             missiles=missiles,
-            mws=self._bearings(parents, motions, fighters, "/sensor/mws/track"),
-            irst=self._bearings(parents, motions, fighters, "/sensor/irst/track"),
+            mws=self._bearings(observables, motions, fighters, "/sensor/mws/track"),
+            irst=self._bearings(observables, motions, fighters, "/sensor/irst/track"),
             penalty_total=self.penalty_total,
         )
         return build_observation(snapshot)
 
-    def _shared(self, parents):
+    def _shared(self, observables):
         """味方の機体(護衛対象機と、撃墜された自機を含む)の observables を返す。"""
-        source = next((p for p in parents if p.isAlive()), None)
+        source = next((o for o in observables if o is not None), None)
         if source is None:
             return {}
-        shared = source.observables.at_p("/shared/fighter")
+        shared = source.at_p("/shared/fighter")
         return {name: shared[name] for name in shared.keys()}
 
     def _team_pos(self, pos) -> tuple[float, float]:
@@ -104,7 +107,7 @@ class TokenObserver:
         v = self.team_origin.relPtoB(np.asarray(vel))
         return float(hypot(v[0], v[1])), float(atan2(v[1], v[0]))
 
-    def _fighter(self, parent, motion, flying: int) -> Fighter:
+    def _fighter(self, observables, motion, flying: int) -> Fighter:
         if motion is None:
             return Fighter(alive=False)
         x, y = self._team_pos(motion.pos())
@@ -115,10 +118,10 @@ class TokenObserver:
             y=y,
             heading=heading,
             speed=speed,
-            missiles=int(parent.observables.at_p("/weapon/remMsls")()),
-            launchable=bool(parent.observables.at_p("/weapon/launchable")()),
+            missiles=int(observables.at_p("/weapon/remMsls")()),
+            launchable=bool(observables.at_p("/weapon/launchable")()),
             flying_missiles=flying,
-            mws_count=len(parent.observables.at_p("/sensor/mws/track")),
+            mws_count=len(observables.at_p("/sensor/mws/track")),
         )
 
     def _escort(self, shared) -> Escort:
@@ -131,15 +134,13 @@ class TokenObserver:
         speed, heading = self._team_heading(motion.vel())
         return Escort(alive=True, x=x, y=y, heading=heading, speed=speed)
 
-    def _tracks(self, parents, motions, fighters) -> tuple[Track, ...]:
+    def _tracks(self, parents, observables, motions, fighters) -> tuple[Track, ...]:
         """編隊で共有された敵の航跡を、枠に入れる順に並べて返す。self.tracks も同じ順にする。"""
-        source = next((p for p in parents if p.isAlive()), None)
+        source = next((o for o in observables if o is not None), None)
         if source is None:
             self.tracks = []
             return ()
-        raw = [
-            Track3D(t).transformTo(self.local_crs) for t in source.observables.at_p("/sensor/track")
-        ]
+        raw = [Track3D(t).transformTo(self.local_crs) for t in source.at_p("/sensor/track")]
         tracks = []
         for track in raw:
             x, y = self._team_pos(track.pos())
@@ -186,13 +187,13 @@ class TokenObserver:
                 flying[owner] += 1
         return missiles, flying
 
-    def _bearings(self, parents, motions, fighters, pointer: str) -> tuple[Bearing, ...]:
+    def _bearings(self, observables, motions, fighters, pointer: str) -> tuple[Bearing, ...]:
         """方位だけの航跡(MWS か IRST)を返す。並び順は tokens 側で並べ直す。"""
         bearings = []
-        for owner, (parent, motion) in enumerate(zip(parents, motions, strict=True)):
+        for owner, (obs, motion) in enumerate(zip(observables, motions, strict=True)):
             if motion is None:
                 continue
-            for raw in parent.observables.at_p(pointer):
+            for raw in obs.at_p(pointer):
                 # 生の origin はセンサの座標系の原点(0)。ローカル座標系に変換すると自機の位置になる
                 track = Track2D(raw).transformTo(self.local_crs)
                 x, y = self._team_pos(track.origin())

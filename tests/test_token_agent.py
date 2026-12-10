@@ -11,6 +11,13 @@ def _start(worker, seed, side="Blue"):
     return worker.reset(card, remote=[side])
 
 
+def _zero_action():
+    return {
+        "motion": np.zeros((spec.NUM_FIGHTERS, 2), dtype=np.float32),
+        "target": np.zeros(spec.NUM_FIGHTERS, dtype=int),
+    }
+
+
 def _penalty_total(obs):
     index = spec.TOKEN_SPECS["global"].index("penalty_total")
     return obs["tokens"]["global"][0, index] * spec.PENALTY_LIMIT
@@ -73,3 +80,26 @@ def test_penalty_total_matches_ruler(worker):
     output = _start(worker, seed=2)
     (obs,) = output.obs.values()
     assert _penalty_total(obs) == 0.0
+
+
+def test_observation_reads_each_fighter_observables_once(worker, monkeypatch):
+    # Agent の parents(Accessor)の observables は読むたびに全体をコピーするので(1回 約0.25ms)、
+    # 観測を1回作る間に生存機ごとに1回だけ読む
+    output = _start(worker, seed=1)
+    for _ in range(5):
+        output = worker.step({name: _zero_action() for name in output.obs})
+    agent = next(a() for a in worker.env.manager.getAgents() if "token" in a().getFullName())
+    parents = agent._ordered_parents()
+    accessor = type(parents[0])
+    original = accessor.observables
+    reads = []
+
+    def counted(self):
+        reads.append(self.getFullName())
+        return original.__get__(self)
+
+    monkeypatch.setattr(accessor, "observables", property(counted))
+    agent.makeObs()
+    alive = sorted(p.getFullName() for p in parents if p.isAlive())
+    assert alive
+    assert sorted(reads) == alive
