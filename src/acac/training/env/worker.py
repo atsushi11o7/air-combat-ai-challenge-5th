@@ -14,7 +14,7 @@ from typing import Any
 
 from ..paths import COMMON_DIR
 from .players import PLAYERS
-from .privileged import build_privileged, fighters_alive
+from .privileged import AssetIndex, build_privileged_teams
 from .score import TEAMS, episode_scores
 from .shaping import register_shaping, shaping_delta, shaping_rewards_config, shaping_totals
 
@@ -214,7 +214,8 @@ class Worker:
         self.infos = {k: None for k in self.obs}
         self.steps = 0
         self._begin_scoring()
-        self.alive = fighters_alive(self.env.manager)
+        self.assets = AssetIndex(self.env.manager)
+        self.alive = self.assets.fighters_alive()
         self.shaping_totals = shaping_totals(self.env.manager, self.remote)
         self.pending = {t: _empty_pending() for t in self.remote}
         output = self._advance(None)
@@ -300,7 +301,7 @@ class Worker:
 
     def _count_events(self):
         """戦闘機の生存数の変化を、remote の陣営の撃墜・被撃墜として数える。"""
-        alive = fighters_alive(self.env.manager)
+        alive = self.assets.fighters_alive()
         for team in self.remote:
             enemy = next(t for t in TEAMS if t != team)
             self.pending[team]["kills"] += self.alive[enemy] - alive[enemy]
@@ -317,7 +318,7 @@ class Worker:
             }
             self.pending[team] = _empty_pending()
         if self.with_privileged and not output.done:
-            output.privileged = {t: build_privileged(self.env.manager, t) for t in teams}
+            output.privileged = build_privileged_teams(self.env.manager, self.assets, sorted(teams))
         return output
 
     def _save_record(self, result: dict[str, Any]):
