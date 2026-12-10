@@ -119,3 +119,16 @@ def test_worker_is_recycled_after_max_matches(monkeypatch):
         assert (env.recycles, env.restarts) == (2, 0)
     # 2試合ごとに別のプロセスになる
     assert pids[0] == pids[1] != pids[2] == pids[3] != pids[4]
+
+
+def test_spawned_workers_do_not_reimport_main_module():
+    import sys
+    from multiprocessing import spawn
+
+    main = sys.modules["__main__"]
+    before = (getattr(main, "__spec__", None), getattr(main, "__file__", None))
+    with vec_env._without_main_module():
+        data = spawn.get_preparation_data("worker")
+        assert "init_main_from_name" not in data
+        assert "init_main_from_path" not in data
+    assert (getattr(main, "__spec__", None), getattr(main, "__file__", None)) == before

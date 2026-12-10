@@ -4,7 +4,9 @@
 全ワーカーを揃えて step するのではなく、送ったものから順に結果を受け取る。
 """
 
+import contextlib
 import multiprocessing as mp
+import sys
 from dataclasses import dataclass
 from multiprocessing.connection import wait
 from typing import Any
@@ -14,6 +16,28 @@ from .worker import StepOutput, run_worker
 
 # 学習側は CUDA を使うので fork しない
 _CONTEXT = mp.get_context("spawn")
+
+
+@contextlib.contextmanager
+def _without_main_module():
+    """この間に起動した spawn の子プロセスに、親のメインモジュールを読み込み直させない。
+
+    spawn の子プロセスは、親の ``__main__``(学習なら acac.training.ppo.train)を読み込み直す。
+    ワーカーには不要な torch と CUDA のライブラリまで読み込まれ、ワーカー1つあたり約0.4GB 増える
+    (実測)。multiprocessing は ``__main__`` の ``__spec__`` と ``__file__`` から読み込み直す
+    モジュールを決めるので、起動の間だけ隠す。ワーカーの関数は acac.training.env.worker から読み込まれる。
+    """
+    main = sys.modules.get("__main__")
+    saved = {k: getattr(main, k) for k in ("__spec__", "__file__") if hasattr(main, k)}
+    try:
+        if main is not None:
+            main.__spec__ = None
+            if "__file__" in saved:
+                del main.__file__
+        yield
+    finally:
+        for k, v in saved.items():
+            setattr(main, k, v)
 
 
 @dataclass
@@ -71,7 +95,8 @@ class VecEnv:
         parent, child = _CONTEXT.Pipe()
         try:
             process = _CONTEXT.Process(target=run_worker, args=(child,), daemon=True)
-            process.start()
+            with _without_main_module():
+                process.start()
         except BaseException:
             parent.close()
             raise
