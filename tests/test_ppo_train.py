@@ -9,8 +9,9 @@ import torch
 from acac.models.network import ModelConfig, PolicyNetwork
 from acac.policies.neural import NeuralPolicy
 from acac.training.ppo import train
+from acac.training.ppo.buffer import Trajectory
 from acac.training.ppo.league import League, LeagueConfig, _counts
-from acac.training.ppo.rollout import SELF_PLAY
+from acac.training.ppo.rollout import SELF_PLAY, Collected
 from acac.training.ppo.train import load_initial_model, run, shaping_weight
 
 SMALL = dict(d_model=32, num_heads=2, ffn_dim=64, encoder_layers=1, decoder_layers=1)
@@ -64,6 +65,31 @@ def test_shaping_weight_decays_to_zero():
     assert shaping_weight(0.1, 10, 10) == 0.0
     assert shaping_weight(0.1, 10, 20) == 0.0
     assert shaping_weight(0.1, 0, 0) == 0.0
+
+
+def test_collect_metrics_counts_decided_matches_and_matches_with_kills():
+    def result(winner, alive):
+        return {
+            "winner": winner,
+            "alive": alive,
+            "elapsed": 1800.0,
+            "side": "Blue",
+            "opponent": SELF_PLAY,
+            "scores": {"Blue": 0.5, "Red": 0.5},
+        }
+
+    collected = Collected(
+        trajectories=[Trajectory()],
+        results=[
+            result("Draw", {"Blue": 4, "Red": 4}),
+            result("Draw", {"Blue": 4, "Red": 3}),
+            result("Blue", {"Blue": 2, "Red": 1}),
+            result("Red", {"Blue": 4, "Red": 4}),
+        ],
+    )
+    metrics = train._collect_metrics(collected)
+    assert metrics["decided_rate"] == 0.5
+    assert metrics["kill_match_rate"] == 0.5
 
 
 # --- 学習ループ ---

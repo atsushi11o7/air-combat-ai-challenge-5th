@@ -20,11 +20,12 @@ from typing import Any
 import numpy as np
 import torch
 
-from ...evaluation.arena import Entrant, run_matches, summarize
+from ...evaluation.arena import NUM_FIGHTERS, Entrant, run_matches, summarize
 from ...models.network import ModelConfig, PolicyNetwork, value_parameters
 from ...policies.neural import NeuralPolicy
 from ..checkpoint import save_checkpoint
 from ..env.privileged import PRIVILEGED_DIMS
+from ..env.score import TEAMS
 from ..env.vec_env import VecEnv
 from ..paths import INTERIM_DIR, REPO_ROOT
 from .buffer import Batch, build_batch
@@ -177,6 +178,12 @@ def _collect_metrics(collected) -> dict[str, float]:
     ]
     metrics["steps_per_match"] = float(np.mean([len(t) for t in trajectories]))
     metrics["elapsed_per_match"] = float(np.mean([r["elapsed"] for r in collected.results]))
+    # 撃墜の平均件数だけでは、一部の試合に偏っているか分からないので、試合の割合も残す
+    results = collected.results
+    metrics["decided_rate"] = float(np.mean([r["winner"] in TEAMS for r in results]))
+    metrics["kill_match_rate"] = float(
+        np.mean([any(r["alive"][t] < NUM_FIGHTERS for t in TEAMS) for r in results])
+    )
     metrics["failures"] = collected.failures
     return metrics
 
@@ -415,7 +422,10 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 result["promoted"] = promoted
                 log(
                     f"[評価 {update}] "
-                    + " ".join(f"{n} {s:.3f}" for n, s in scores.items())
+                    + " ".join(
+                        f"{n} {s['mean_score']:.3f}({s['win']}勝{s['draw']}分{s['loss']}敗)"
+                        for n, s in summaries.items()
+                    )
                     + (" → best に昇格" if promoted else "")
                 )
 
@@ -457,6 +467,7 @@ def _format(r: dict[str, Any]) -> str:
     text = (
         f"[{r['update']}] {r['phase']} {r['samples']} 件 {scores} "
         f"撃墜 {r['kills_per_match']:.2f} 被撃墜 {r['losses_per_match']:.2f} "
+        f"決着 {r['decided_rate']:.0%} 撃墜あり {r['kill_match_rate']:.0%} "
         f"途中の報酬 {r['shaping_per_match']:.2f}×{r['shaping_weight']:g} "
         f"価値 {r['value_loss']:.4f} EV {r['explained_variance']:.2f}"
     )
