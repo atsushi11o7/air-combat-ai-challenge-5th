@@ -113,7 +113,9 @@ class GraphedForward:
         # メモリはグラフごとに別にする。共有すると、記録と違う順に再生したときに他のグラフの領域を
         # 上書きし得る(PyTorch の CUDA Graphs の注意事項)。区分ごとに好きな順で再生するので共有しない
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        # 収集を別スレッドで回すと、記録の最中にメインスレッドが学習の CUDA の処理を出す。既定の
+        # "global" ではそれが記録を壊す操作として扱われて失敗するので、このスレッドだけを見る
+        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
             out = self.model(obs, priv)
         return graph, obs, priv, out, (_shapes(obs), _shapes(priv))
 

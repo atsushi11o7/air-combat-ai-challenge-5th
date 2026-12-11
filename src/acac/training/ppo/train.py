@@ -29,9 +29,10 @@ from ..env.score import TEAMS
 from ..env.vec_env import VecEnv
 from ..paths import INTERIM_DIR, REPO_ROOT
 from .buffer import Batch, build_batch
+from .collector import BackgroundCollector
 from .league import League, LeagueConfig
 from .losses import LossConfig
-from .rollout import SELF_PLAY, Learner, collect
+from .rollout import SELF_PLAY
 from .update import UpdateConfig, ppo_update, value_warmup
 
 ANCHOR = "anchor"
@@ -329,7 +330,8 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
         else Entrant("token", "best", NeuralPolicy.load(Path(best["path"]), device))
     )
 
-    learner = Learner(model, device, cuda_graphs=config.get("cuda_graphs", False))
+    collector = BackgroundCollector(model, device, cuda_graphs=config.get("cuda_graphs", False))
+    async_collect = config.get("async_collect", False)
     if resume:
         if "torch_rng" in state:
             torch.set_rng_state(state["torch_rng"])
@@ -338,22 +340,44 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     shaping = config["shaping"]
     result: dict[str, Any] = {}
     with VecEnv(config["num_workers"], config.get("worker_max_matches", 20)) as env:
-        while update < config["updates"]:
-            start = time.perf_counter()
-            weight = shaping_weight(shaping["weight"], shaping.get("decay_updates"), update)
-            opponents = league.opponents(config["matches_per_update"], rng)
-            collected = collect(
-                env,
-                learner,
-                opponents,
-                seed=config["seed"] * 1_000_003 + update,
+
+        def start_collect(index: int) -> float:
+            """index 回目の更新に使う試合の収集を始め、途中の報酬の重みを返す。"""
+            weight = shaping_weight(shaping["weight"], shaping.get("decay_updates"), index)
+            collector.start(
+                env=env,
+                opponents=league.opponents(config["matches_per_update"], rng),
+                seed=config["seed"] * 1_000_003 + index,
                 shaping_weight=weight,
                 log=_quiet,
             )
+            return weight
+
+        weight = None
+        while update < config["updates"]:
+            start = time.perf_counter()
+            if not collector.running:
+                weight = start_collect(update)
+            collected = collector.result()
             collect_end = time.perf_counter()
+            collect_wall = collector.seconds
+            this_weight = weight
+            # 次の更新の収集を、この更新の間に回す。評価の前は回さない(評価も同じワーカーを使う)
+            following = update + 1
+            if (
+                async_collect
+                and following < config["updates"]
+                and following % config["eval"]["every"] != 0
+            ):
+                weight = start_collect(following)
+            collect_metrics = _collect_metrics(collected)
             batch, dropped = build_batch(
                 collected.trajectories, config["gamma"], config["lam"], device
             )
+            rss_gb = _rss_gb()
+            # 次の収集の記録と同時に持たないよう、すぐに手放す(メインプロセスのメモリの上限のため)
+            del collected
+            gc.collect()
             batch_end = time.perf_counter()
             warming = update < config["warmup"]["updates"]
             if warming:
@@ -364,29 +388,32 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 metrics = ppo_update(
                     model, optimizer, batch, loss_config, update_config, reference, generator
                 )
+            collector.sync(model)
             update_end = time.perf_counter()
             update += 1
             result = {
                 "update": update,
                 "phase": "warmup" if warming else "ppo",
-                "shaping_weight": weight,
+                "shaping_weight": this_weight,
                 "samples": len(batch),
                 "dropped": dropped,
                 "explained_variance": explained_variance(batch),
                 # EV は目標の分散が小さいと振れやすいので、目標の広がりと予測誤差も残す
                 "return_std": float(batch.returns.std()),
                 "value_rmse": float((batch.returns - batch.old_values).pow(2).mean().sqrt()),
-                **_collect_metrics(collected),
+                **collect_metrics,
                 **metrics,
+                # 非同期のときは、更新の間に終わらなかった分だけ待つ。収集そのものの時間は collect_wall
                 "collect_seconds": collect_end - start,
+                "collect_wall_seconds": collect_wall,
                 "batch_seconds": batch_end - collect_end,
                 "update_seconds": update_end - batch_end,
                 # 記録を手放す前のメインプロセスの RSS(GB)
-                "rss_gb": _rss_gb(),
+                "rss_gb": rss_gb,
             }
             # 次の収集・評価の間に前回の記録を持ち越さない(持ち越すとピークのメモリが約2倍になり、
             # RAM 15GB の環境でメインプロセスが強制終了された)
-            del batch, collected
+            del batch
             gc.collect()
 
             save_start = time.perf_counter()
@@ -474,7 +501,8 @@ def _format(r: dict[str, Any]) -> str:
     if r["phase"] == "ppo":
         text += f" KL {r['approx_kl']:.4f} clip {r['clip_fraction']:.2f} ent {r['entropy']:.2f}"
     return (
-        text + f"(収集 {r['collect_seconds']:.0f}秒 バッチ {r['batch_seconds']:.0f}秒 "
+        text + f"(収集 {r.get('collect_wall_seconds', r['collect_seconds']):.0f}秒 "
+        f"待ち {r['collect_seconds']:.0f}秒 バッチ {r['batch_seconds']:.0f}秒 "
         f"更新 {r['update_seconds']:.0f}秒 評価 {r['eval_seconds']:.0f}秒 "
         f"保存 {r['save_seconds']:.0f}秒 合計 {r['total_seconds']:.0f}秒)"
     )

@@ -4,6 +4,7 @@
 固定の相手(BC のモデル、過去のチェックポイント)の観測は NeuralPolicy で推論する。
 """
 
+import contextlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -106,14 +107,23 @@ class Learner:
         model: Critic を持つネットワーク。
         device: 推論に使うデバイス。
         cuda_graphs: forward を CUDA Graphs で記録して再生するか(graphed.py)。CUDA のときだけ効く。
+        lock: 推論の間ずっと持つロック。別のスレッドが重みを書き換えるとき、推論の途中で重みが
+            変わらないようにする(collector.py)。
     """
 
-    def __init__(self, model: PolicyNetwork, device: torch.device | str, cuda_graphs: bool = False):
+    def __init__(
+        self,
+        model: PolicyNetwork,
+        device: torch.device | str,
+        cuda_graphs: bool = False,
+        lock: contextlib.AbstractContextManager | None = None,
+    ):
         # train / eval は推論のたびには切り替えない(全モジュールを辿るので遅い)。collect の最初に
         # eval にし、ppo_update / value_warmup が train に戻す。このネットワークには dropout も
         # BatchNorm もないので出力はどちらでも同じだが、Transformer は eval のときだけ速い経路を使う
         self.model = model
         self.device = torch.device(device)
+        self.lock = lock if lock is not None else contextlib.nullcontext()
         self.graphed = (
             GraphedForward(model, self.device)
             if cuda_graphs and self.device.type == "cuda"
@@ -134,6 +144,10 @@ class Learner:
         """
         if not observations:
             return []
+        with self.lock:
+            return self._act(observations, privileged)
+
+    def _act(self, observations: list[dict], privileged: list[dict]) -> list[dict[str, Any]]:
         if self.graphed is not None:
             obs, out = self.graphed(observations, privileged)
         else:

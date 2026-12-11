@@ -146,7 +146,8 @@ def test_load_initial_model_adds_critic_and_keeps_actor(tmp_path):
         torch.testing.assert_close(model.get_parameter(name), param)
 
 
-def test_training_loop_warms_up_resumes_and_evaluates(tmp_path):
+@pytest.mark.parametrize("async_collect", [False, True])
+def test_training_loop_warms_up_resumes_and_evaluates(tmp_path, async_collect):
     bc = _bc_checkpoint(tmp_path / "bc.pt")
     out_dir = tmp_path / "run"
 
@@ -154,6 +155,7 @@ def test_training_loop_warms_up_resumes_and_evaluates(tmp_path):
         c = _config(tmp_path / "bc.pt", updates)
         # 昇格の経路を通すため、評価のたびに必ず昇格させる
         c["eval"].update(every=2, promote_vs_best=0.0, promote_vs_anchor=0.0)
+        c["async_collect"] = async_collect
         return dict(c, resume=str(out_dir)) if resume else c
 
     run(config(1, resume=False), out_dir, log=lambda _: None)
