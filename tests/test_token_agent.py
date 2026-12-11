@@ -103,3 +103,38 @@ def test_observation_reads_each_fighter_observables_once(worker, monkeypatch):
     alive = sorted(p.getFullName() for p in parents if p.isAlive())
     assert alive
     assert sorted(reads) == alive
+
+
+def test_target_in_range_agrees_with_true_target_state(worker):
+    """観測の「射程内」(航跡から計算)を、目標の本当の位置・速度で計算した射程と比べる(内部の値は検証にだけ使う)。"""
+    from ASRCAISim1.core import Fighter
+
+    output = _start(worker, seed=0)
+    agent = next(a() for a in worker.env.manager.getAgents() if "token" in a().getFullName())
+    fighters = {
+        str(f().getUUIDForTrack()): f()
+        for f in worker.env.manager.getAssets(lambda a: isinstance(a, Fighter))
+    }
+    agree = compared = inside_count = 0
+    for _ in range(400):
+        if output.done:
+            break
+        (obs,) = output.obs.values()
+        parents = agent._ordered_parents()
+        for j, track in enumerate(agent.observer.tracks[: spec.MAX_TRACKS]):
+            target = fighters[str(track.truth)]
+            for i, parent in enumerate(parents):
+                if not parent.isAlive():
+                    continue
+                own = fighters[str(parent.getUUIDForTrack())]
+                rmax = parent.getRmax(own.pos(), own.vel(), target.pos(), target.vel())
+                inside = np.linalg.norm(target.pos() - own.pos()) < rmax
+                agree += bool(obs["target_in_range"][i, j + 1]) == inside
+                inside_count += inside
+                compared += 1
+        output = worker.step({name: _zero_action() for name in output.obs})
+    assert compared > 100
+    # 射程の内と外の両方を比べている(seed 0 の実測では 1764 組のうち 985 組が射程内)
+    assert 0 < inside_count < compared
+    # 航跡の推定誤差で境界付近は食い違いうる(発射時の判定の実測では 97.5% が一致)
+    assert agree / compared > 0.9

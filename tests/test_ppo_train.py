@@ -156,12 +156,15 @@ def test_training_loop_warms_up_resumes_and_evaluates(tmp_path, async_collect):
         # 昇格の経路を通すため、評価のたびに必ず昇格させる
         c["eval"].update(every=2, promote_vs_best=0.0, promote_vs_anchor=0.0)
         c["async_collect"] = async_collect
+        c["range_mask"] = True
         return dict(c, resume=str(out_dir)) if resume else c
 
     run(config(1, resume=False), out_dir, log=lambda _: None)
 
     # 1回目はウォームアップなので、Actor は BC のまま
     state = torch.load(out_dir / "last.pt", weights_only=False)
+    # 射程の mask の設定は、BC のチェックポイントになくてもスナップショットに残る
+    assert state["model_config"]["range_mask"] is True
     assert state["update"] == 1
     for name, param in bc.state_dict().items():
         torch.testing.assert_close(state["state_dict"][name], param)

@@ -94,6 +94,36 @@ def test_illegal_targets_are_masked(model):
     assert legal[torch.arange(4), actions["target"][0]].all()
 
 
+def test_range_mask_is_applied_only_when_configured():
+    torch.manual_seed(0)
+    plain = PolicyNetwork(ModelConfig()).eval()
+    masked = PolicyNetwork(ModelConfig(range_mask=True)).eval()
+    masked.load_state_dict(plain.state_dict())
+    obs = _observation(tracks=3)
+    obs["target_in_range"][:, 2] = False
+    obs["target_in_range"][1, 1] = False
+    batch = collate([obs])
+    legal = batch["legal_target"][0]
+    assert legal[:, 1:4].all()
+    # 設定のないモデルは射程を見ない
+    assert (plain(batch).target[0][legal] > ILLEGAL_LOGIT).all()
+    target = masked(batch).target[0]
+    allowed = legal & batch["target_in_range"][0]
+    assert (target[~allowed] == ILLEGAL_LOGIT).all()
+    assert (target[allowed] > ILLEGAL_LOGIT).all()
+    torch.testing.assert_close(target[allowed], plain(batch).target[0][allowed])
+    actions = sample(masked(batch))
+    assert allowed[torch.arange(4), actions["target"][0]].all()
+
+
+def test_collate_treats_missing_target_in_range_as_in_range():
+    obs = _observation()
+    del obs["target_in_range"]
+    batch = collate([obs])
+    assert batch["target_in_range"].all()
+    assert batch["target_in_range"].shape == batch["legal_target"].shape
+
+
 def test_bearing_slot_order_does_not_change_output(model):
     obs = _observation()
     order = np.random.default_rng(0).permutation(spec.MAX_IRST)

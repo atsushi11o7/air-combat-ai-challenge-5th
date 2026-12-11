@@ -70,6 +70,8 @@ class Track:
         heading: 針路 [rad]。
         speed: 速度 [m/s]。
         rnorm: 自機それぞれから見た rNorm。撃墜された自機の分は None。
+        in_range: 自機それぞれから見て、目標が今の速度のまま飛び続けたときの射程(Rmax)の内側か。
+            撃墜された自機の分は None。空なら、どの自機からも射程内とみなす。
     """
 
     x: float
@@ -77,6 +79,7 @@ class Track:
     heading: float
     speed: float
     rnorm: tuple[float | None, ...]
+    in_range: tuple[bool | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -320,6 +323,10 @@ def _validate(snap: Snapshot) -> None:
     for i, t in enumerate(snap.tracks):
         if len(t.rnorm) != spec.NUM_FIGHTERS:
             raise ValueError(f"航跡 {i} の rNorm の数が {spec.NUM_FIGHTERS} でない: {len(t.rnorm)}")
+        if t.in_range and len(t.in_range) != spec.NUM_FIGHTERS:
+            raise ValueError(
+                f"航跡 {i} の射程内の判定の数が {spec.NUM_FIGHTERS} でない: {len(t.in_range)}"
+            )
 
 
 def build_observation(snap: Snapshot) -> dict:
@@ -353,9 +360,16 @@ def build_observation(snap: Snapshot) -> dict:
     legal_target[:, 0] = True
     can_fire = np.array([f.alive and f.launchable for f in snap.fighters], dtype=bool)
     legal_target[:, 1:] = can_fire[:, None] & masks["track"][None, :]
+    # 射程の外(分かっているものだけ偽)。航跡の枠の並びは masks["track"] と同じ snap.tracks の順
+    target_in_range = np.ones((spec.NUM_FIGHTERS, spec.NUM_TARGETS), dtype=bool)
+    for j, track in enumerate(snap.tracks[: spec.MAX_TRACKS]):
+        for i, inside in enumerate(track.in_range):
+            if inside is False:
+                target_in_range[i, j + 1] = False
     return {
         "tokens": tokens,
         "masks": masks,
         "legal_target": legal_target,
         "fighter_valid": fighter_valid,
+        "target_in_range": target_in_range,
     }

@@ -25,6 +25,27 @@ from .tokens import (
 )
 
 
+def _in_range(parent, motion: MotionState, track: Track3D) -> bool:
+    """目標が今の速度のまま飛び続けたときの、自機の誘導弾の射程(Rmax)の内側か。
+
+    rNorm の RHead / RTail(目標が直ちにこちらを向く / 背を向ける場合)と違い、目標の今の針路を
+    そのまま使う。発射時のこの比は命中率とよく対応する(射程の外からの発射の命中率は約6〜8%、
+    射程の半分以内は約14%。100試合の実測)。
+
+    Args:
+        parent: 自機(FighterAccessor)。
+        motion: 自機の運動状態。
+        track: 目標の航跡。
+
+    Returns:
+        射程の内側なら True。
+    """
+    crs = motion.getCRS()
+    rs, rt = motion.pos(crs), track.pos(crs)
+    rmax = parent.getRmax(rs, motion.vel(crs), rt, track.vel(crs), crs)
+    return bool(np.linalg.norm(np.asarray(rt) - np.asarray(rs)) < rmax)
+
+
 class TokenObserver:
     """1つの陣営の観測を作る。試合をまたいで持ち越す状態があるので、試合ごとに作り直す。
 
@@ -149,7 +170,13 @@ class TokenObserver:
                 float(calcRNorm(p, m, track, False)) if m is not None else None
                 for p, m in zip(parents, motions, strict=True)
             )
-            tracks.append(Track(x=x, y=y, heading=heading, speed=speed, rnorm=rnorm))
+            in_range = tuple(
+                _in_range(p, m, track) if m is not None else None
+                for p, m in zip(parents, motions, strict=True)
+            )
+            tracks.append(
+                Track(x=x, y=y, heading=heading, speed=speed, rnorm=rnorm, in_range=in_range)
+            )
         order = order_tracks(tracks, fighters)
         self.tracks = [raw[i] for i in order]
         return tuple(tracks[i] for i in order)

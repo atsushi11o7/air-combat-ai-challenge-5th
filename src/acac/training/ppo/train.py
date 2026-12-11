@@ -293,6 +293,9 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
 
     init = Path(config["init"])
     model, reference = load_initial_model(init, device)
+    if config.get("range_mask") is not None:
+        # 初期値のチェックポイントの設定を上書きする。スナップショットにも残り、提出物も同じ mask になる
+        model.config.range_mask = bool(config["range_mask"])
     loss_config = LossConfig(**config["loss"])
     update_config = UpdateConfig(**config["update"])
     critic_update_config = UpdateConfig(**{**config["update"], **config["warmup"]["update"]})

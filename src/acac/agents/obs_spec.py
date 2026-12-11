@@ -158,6 +158,9 @@ def observation_space() -> spaces.Dict:
     - ``masks``: 種類ごとの (最大数,) の bool 配列。枠が有効か。
     - ``legal_target``: (機体, 射撃目標) の bool 配列。射撃目標の合法 mask。
     - ``fighter_valid``: (機体,) の bool 配列。観測の時点で自機が生存しているか。
+    - ``target_in_range``: (機体, 射撃目標) の bool 配列。目標が今の速度のまま飛び続けたときの
+      射程(Rmax)の内側か。列0(撃たない)と、航跡のない枠は真。射程で射撃目標を絞るモデル
+      (``ModelConfig.range_mask``)だけが ``legal_target`` に重ねて使う。
 
     Returns:
         観測の空間。
@@ -175,6 +178,7 @@ def observation_space() -> spaces.Dict:
             ),
             "legal_target": spaces.Box(0, 1, (NUM_FIGHTERS, NUM_TARGETS), dtype=np.bool_),
             "fighter_valid": spaces.Box(0, 1, (NUM_FIGHTERS,), dtype=np.bool_),
+            "target_in_range": spaces.Box(0, 1, (NUM_FIGHTERS, NUM_TARGETS), dtype=np.bool_),
         }
     )
 

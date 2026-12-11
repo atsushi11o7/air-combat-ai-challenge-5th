@@ -98,6 +98,27 @@ def test_legal_target_follows_launchable_and_tracks():
     assert legal[2].tolist() == [True, False, False, False, False, False]
 
 
+def test_target_in_range_marks_only_known_out_of_range_tracks():
+    near = Track(0.0, 0.0, 0.0, 0.0, rnorm=(0.5,) * 4, in_range=(True, False, None, True))
+    unknown = _track(50_000.0)  # in_range が空なら射程内とみなす
+    far = Track(0.0, 0.0, 0.0, 0.0, rnorm=(0.5,) * 4, in_range=(False,) * 4)
+    obs = build_observation(_snapshot(tracks=(near, unknown, far)))
+    in_range = obs["target_in_range"]
+    assert spec.observation_space().contains(obs)
+    assert in_range[:, 0].all()
+    assert in_range[:, 1].tolist() == [True, False, True, True]
+    assert in_range[:, 2].all()
+    assert not in_range[:, 3].any()
+    # 航跡のない枠は真のまま(legal_target の側で選べない)
+    assert in_range[:, 4:].all()
+
+
+def test_target_in_range_with_wrong_length_is_rejected():
+    track = Track(0.0, 0.0, 0.0, 0.0, rnorm=(0.5,) * 4, in_range=(True,))
+    with pytest.raises(ValueError):
+        build_observation(_snapshot(tracks=(track,)))
+
+
 def test_rnorm_is_clipped_only_above():
     track = Track(0.0, 0.0, 0.0, 0.0, rnorm=(-0.4, 10.0, None, 1.0))
     obs = build_observation(_snapshot(tracks=(track,)))

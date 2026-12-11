@@ -44,6 +44,9 @@ league:
   pool: 0.3
   anchor: 0.2
   pool_size: 20
+# 射程(目標が今の速度のまま飛び続けたときの Rmax)の外の航跡を射撃目標に選べなくする
+# (models/network.py の ModelConfig.range_mask)。null なら初期値のチェックポイントの設定のまま
+range_mask: null
 # 収集の推論の forward を CUDA Graphs で記録して再生する(training/ppo/graphed.py)
 cuda_graphs: true
 # 次の更新の収集を、今の更新(バッチ作り・PPO の更新)の間に別スレッドで回す(training/ppo/collector.py)。

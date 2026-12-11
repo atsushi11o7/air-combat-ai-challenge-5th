@@ -33,6 +33,9 @@ class ModelConfig:
         critic_layers: 特権情報の Encoder の層数。
         yaw_bins: 旋回率の選択肢の数。-1〜+1 を等間隔に分ける(奇数なら 0 を含む)。
         privileged_dims: 特権情報の種類ごとの特徴量の数。空なら Critic を作らない。
+        range_mask: 目標が今の速度のまま飛び続けたときの射程(Rmax)の外にいる航跡を、射撃目標に
+            選べなくする(観測の ``target_in_range``)。射程の外からの発射は当たりにくく(約6〜8%)、
+            それで序盤に弾を撃ち尽くして引き分けになっていた。
     """
 
     d_model: int = 128
@@ -43,6 +46,7 @@ class ModelConfig:
     critic_layers: int = 2
     yaw_bins: int = 21
     privileged_dims: dict[str, int] = field(default_factory=dict)
+    range_mask: bool = False
 
 
 @dataclass
@@ -130,6 +134,10 @@ def collate(observations: list[dict], device: torch.device | str = "cpu") -> dic
             },
             "legal_target": stack([o["legal_target"] for o in observations]),
             "fighter_valid": stack([o["fighter_valid"] for o in observations]),
+            # target_in_range を持たない観測(この項目を足す前の BC の教師データなど)は全部射程内
+            "target_in_range": stack(
+                [o.get("target_in_range", np.ones_like(o["legal_target"])) for o in observations]
+            ),
         },
         device,
     )
@@ -312,7 +320,11 @@ class PolicyNetwork(nn.Module):
         pointer = torch.einsum("bfd,btd->bft", self.pointer_query(query), keys)
         pointer = pointer / math.sqrt(self.config.d_model)
         target = torch.cat([self.no_fire_head(query), pointer], dim=-1).float()
-        target = torch.where(obs["legal_target"], target, torch.full_like(target, ILLEGAL_LOGIT))
+        legal = obs["legal_target"]
+        if self.config.range_mask and "target_in_range" in obs:
+            # 列0(撃たない)は target_in_range でも真なので、選べる選択肢は必ず残る
+            legal = legal & obs["target_in_range"]
+        target = torch.where(legal, target, torch.full_like(target, ILLEGAL_LOGIT))
 
         value = None
         if privileged is not None:

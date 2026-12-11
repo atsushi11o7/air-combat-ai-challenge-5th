@@ -24,6 +24,7 @@ def test_observation_space_accepts_empty_observation():
         "masks": {s.name: np.zeros(s.max_count, dtype=bool) for s in obs_spec.TOKENS},
         "legal_target": np.zeros((obs_spec.NUM_FIGHTERS, obs_spec.NUM_TARGETS), dtype=bool),
         "fighter_valid": np.zeros(obs_spec.NUM_FIGHTERS, dtype=bool),
+        "target_in_range": np.ones((obs_spec.NUM_FIGHTERS, obs_spec.NUM_TARGETS), dtype=bool),
     }
     assert space.contains(obs)
     # dtype が違えば受理されない(float64 の混入を検出する)
