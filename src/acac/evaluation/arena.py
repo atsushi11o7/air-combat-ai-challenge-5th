@@ -116,6 +116,11 @@ def run_matches(
         entrants[TEAMS[1 - TEAMS.index(card["side"])]] = opponent
         return {team: e.policy for team, e in entrants.items() if e.policy is not None}
 
+    # 記憶を持つ Policy の記憶は (ワーカー, Agent) と試合の番号で引く。試合の番号はこの関数の中で
+    # 数え直すので、前の呼び出しの記憶を消しておく
+    for entrant in (player, opponent):
+        if hasattr(entrant.policy, "reset"):
+            entrant.policy.reset()
     results: list[dict[str, Any]] = []
     pending = list(reversed(cards))
     running: dict[int, dict[str, Any]] = {}

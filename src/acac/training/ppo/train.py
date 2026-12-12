@@ -76,7 +76,9 @@ def _git_commit() -> str:
     return commit + ("-dirty" if git("status", "--porcelain", "--untracked-files=no") else "")
 
 
-def load_initial_model(path: Path, device: torch.device) -> tuple[PolicyNetwork, dict]:
+def load_initial_model(
+    path: Path, device: torch.device, memory_size: int | None = None
+) -> tuple[PolicyNetwork, dict]:
     """BC か PPO のチェックポイントから、Critic を持つネットワークを作る。
 
     BC のチェックポイントには Critic がないので、Critic は初期値のまま足す。PPO のチェックポイント
@@ -86,21 +88,35 @@ def load_initial_model(path: Path, device: torch.device) -> tuple[PolicyNetwork,
     Args:
         path: BC か PPO のチェックポイント。
         device: 置くデバイス。
+        memory_size: 記憶(LSTM)の次元。None ならチェックポイントの設定のまま。記憶を持たない
+            チェックポイントに記憶を足すときは、記憶の部分は初期値のまま(出力に足す線形層が0なので、
+            読み込んだ直後の出力は元のネットワークと一致する)。
 
     Returns:
         ネットワークと、読み込んだ Actor の重み(L2 の罰の基準。Critic のパラメータは含まない)。
 
     Raises:
-        ValueError: チェックポイントに Actor の一部が欠けている場合。
+        ValueError: チェックポイントに Actor の一部が欠けている場合と、記憶を持つチェックポイントを
+            記憶なし(``memory_size=0``)で読もうとした場合。
     """
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    config = ModelConfig(**{**checkpoint["model_config"], "privileged_dims": PRIVILEGED_DIMS})
+    overrides = {"privileged_dims": PRIVILEGED_DIMS}
+    if memory_size is not None:
+        overrides["memory_size"] = memory_size
+    config = ModelConfig(**{**checkpoint["model_config"], **overrides})
     model = PolicyNetwork(config)
     missing, unexpected = model.load_state_dict(checkpoint["state_dict"], strict=False)
     critic = {
         n for n, p in model.named_parameters() if any(p is q for q in value_parameters(model))
     }
-    if unexpected or set(missing) - critic:
+    # 記憶の部分も、記憶を持たないチェックポイントにはないので初期値のまま足す
+    memory = {n for n, _ in model.named_parameters() if n.startswith("memory_")}
+    if any(n.startswith("memory_") for n in unexpected):
+        raise ValueError(
+            "記憶(LSTM)を持つチェックポイントは、記憶なし(memory.size: 0)では読み込めない"
+            f"(学習した記憶を捨てることになるため): {path}"
+        )
+    if unexpected or set(missing) - critic - memory:
         raise ValueError(f"BC の重みが合わない: 欠け {missing}、余り {unexpected}")
     model.to(device)
     reference = {
@@ -299,10 +315,26 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     torch.manual_seed(config["seed"])
 
     init = Path(config["init"])
-    model, reference = load_initial_model(init, device)
-    if config.get("range_mask") is not None:
+    memory_config = config.get("memory") or {}
+    memory_size = memory_config.get("size")
+    range_mask = config.get("range_mask")
+    state = None
+    if resume:
+        state = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
+        # 構造は再開先のスナップショットに合わせる。設定の memory.size や range_mask を書き忘れても、
+        # 書き換えても、途中までの学習と同じネットワークで続ける
+        memory_size = state["model_config"].get("memory_size", 0)
+        range_mask = state["model_config"].get("range_mask")
+    model, reference = load_initial_model(init, device, memory_size)
+    # 記憶を持つネットワークは、軌跡を系列に区切って学習する
+    sequence = (
+        (memory_config["sequence_length"], memory_config["burn_in"])
+        if model.memory_cell is not None
+        else None
+    )
+    if range_mask is not None:
         # 初期値のチェックポイントの設定を上書きする。スナップショットにも残り、提出物も同じ mask になる
-        model.config.range_mask = bool(config["range_mask"])
+        model.config.range_mask = bool(range_mask)
     loss_config = LossConfig(**config["loss"])
     update_config = UpdateConfig(**config["update"])
     critic_update_config = UpdateConfig(**{**config["update"], **config["warmup"]["update"]})
@@ -322,8 +354,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     best = {"path": str(init), "update": None}
 
     generator = torch.Generator().manual_seed(config["seed"])
-    if resume:
-        state = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
+    if state is not None:
         model.load_state_dict(state["state_dict"])
         optimizer.load_state_dict(state["optimizer"])
         critic_optimizer.load_state_dict(state["critic_optimizer"])
@@ -345,7 +376,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
 
     collector = BackgroundCollector(model, device, cuda_graphs=config.get("cuda_graphs", False))
     async_collect = config.get("async_collect", False)
-    if resume:
+    if state is not None:
         if "torch_rng" in state:
             torch.set_rng_state(state["torch_rng"])
         if device.type == "cuda" and state.get("cuda_rng") is not None:
@@ -363,6 +394,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 seed=config["seed"] * 1_000_003 + index,
                 shaping_weight=weight,
                 penalty_loss_reward=config.get("penalty_loss_reward", 0.0),
+                sequence=sequence,
                 log=_quiet,
             )
             return weight
@@ -386,7 +418,12 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 weight = start_collect(following)
             collect_metrics = _collect_metrics(collected)
             batch, dropped = build_batch(
-                collected.trajectories, config["gamma"], config["lam"], device
+                collected.trajectories,
+                config["gamma"],
+                config["lam"],
+                device,
+                sequence=sequence,
+                memory_shape=(None if sequence is None else tuple(model.initial_state(1)[0].shape)),
             )
             rss_gb = _rss_gb()
             # 次の収集の記録と同時に持たないよう、すぐに手放す(メインプロセスのメモリの上限のため)

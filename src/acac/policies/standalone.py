@@ -31,5 +31,9 @@ class NeuralStandalonePolicy(StandalonePolicy):
         """
         return cls(NeuralPolicy.load(path, "cpu", deterministic))
 
+    def reset(self):
+        # 試合の始めに1回呼ばれる。記憶を持つネットワークの記憶を消す
+        self.policy.reset()
+
     def step(self, observation, reward, done, info, agentFullName, observation_space, action_space):
-        return self.policy.act([observation])[0]
+        return self.policy.act([observation], [(agentFullName, 0)])[0]

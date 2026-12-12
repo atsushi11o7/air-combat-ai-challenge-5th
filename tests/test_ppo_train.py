@@ -176,9 +176,9 @@ def test_anchor_checkpoint_is_separate_from_init(tmp_path, monkeypatch, separate
     initial = {}
     real_load_initial_model = train.load_initial_model
 
-    def recording_load_initial_model(path, device):
+    def recording_load_initial_model(path, device, memory_size=None):
         initial["path"] = path
-        initial["model"], initial["reference"] = real_load_initial_model(path, device)
+        initial["model"], initial["reference"] = real_load_initial_model(path, device, memory_size)
         return initial["model"], initial["reference"]
 
     leagues = []
@@ -321,3 +321,42 @@ def test_promotion_without_confirmation(monkeypatch):
     eval_config = dict(_EVAL, confirm_matches=None)
     assert _decide({"anchor": 0.6, "benchmark_fixed": 0.5}, eval_config) == (True, None)
     assert calls == []
+
+
+def test_training_loop_with_memory_trains_on_sequences_and_evaluates(tmp_path):
+    bc = _bc_checkpoint(tmp_path / "bc.pt")
+    out_dir = tmp_path / "run"
+    c = _config(tmp_path / "bc.pt", 2)
+    c["eval"].update(every=2, promote_vs_best=0.0, promote_vs_anchor=0.0)
+    c["memory"] = {"size": 8, "sequence_length": 4, "burn_in": 2}
+    # 記憶を持つネットワークは CUDA Graphs を使わずに推論する(指定しても無視される)
+    c["cuda_graphs"] = True
+    run(c, out_dir, log=lambda _: None)
+    # 再開では、設定に記憶の次元がなくても(既定の null に戻っても)スナップショットの構造で続ける
+    c = dict(c, updates=3, resume=str(out_dir))
+    c["memory"] = {"size": None, "sequence_length": 4, "burn_in": 2}
+    run(c, tmp_path / "unused", log=lambda _: None)
+
+    lines = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text().splitlines()]
+    assert [r["phase"] for r in lines] == ["warmup", "ppo", "ppo"]
+    assert all(np.isfinite(r["approx_kl"]) for r in lines[1:])
+    # 評価では、記憶を持つ今のモデルを NeuralPolicy として戦わせる
+    assert set(lines[1]["eval"]) == {"anchor"} and lines[1]["promoted"]
+    state = torch.load(out_dir / "last.pt", weights_only=False)
+    assert state["model_config"]["memory_size"] == 8
+    assert "memory_cell.weight_ih" in state["state_dict"]
+    # BC の重みは記憶を持たないので、記憶の出力は0から始まり、PPO の更新で動く
+    assert state["state_dict"]["memory_out.weight"].abs().sum() > 0
+    best = NeuralPolicy.load(out_dir / "best.pt", "cpu")
+    assert best.model.memory_cell is not None
+    del bc
+
+
+def test_memory_checkpoint_cannot_be_loaded_without_memory(tmp_path):
+    model = PolicyNetwork(ModelConfig(**SMALL, memory_size=8))
+    torch.save(
+        {"model_config": asdict(model.config), "state_dict": model.state_dict()},
+        tmp_path / "memory.pt",
+    )
+    with pytest.raises(ValueError, match="記憶"):
+        load_initial_model(tmp_path / "memory.pt", torch.device("cpu"), memory_size=0)

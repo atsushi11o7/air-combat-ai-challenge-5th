@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from ...models.network import entropy, log_prob
+from ...models.network import PolicyOutput, entropy, log_prob
 from .buffer import Batch
 
 
@@ -82,6 +82,9 @@ def ppo_loss(
     batch: Batch,
     config: LossConfig,
     reference: dict[str, torch.Tensor] | None = None,
+    state: torch.Tensor | None = None,
+    sequence_length: int | None = None,
+    mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """ミニバッチの PPO の損失(方策 + 価値 + entropy + 初期パラメータへの罰)。
 
@@ -90,11 +93,21 @@ def ppo_loss(
         batch: ミニバッチ。
         config: 損失の係数。
         reference: 初期パラメータ。None なら罰を付けない。
+        state: 系列の頭の記憶(記憶を持つネットワークを系列で学習するとき)。
+        sequence_length: 系列の長さ。None なら各ステップを独立に扱う。
+        mask: (N,) の bool。損失に入れるステップ(系列の burn-in と埋めた分を除く)。None なら全部。
 
     Returns:
         損失と指標。
     """
-    out = model(batch.obs, batch.privileged)
+    out = model(batch.obs, batch.privileged, state=state, sequence_length=sequence_length)
+    if mask is not None:
+        # 損失に入れるステップだけを残す(burn-in は記憶を作り直すためだけに流した)
+        keep = mask.nonzero(as_tuple=True)[0]
+        out = PolicyOutput(
+            yaw=out.yaw[keep], accel=out.accel[keep], target=out.target[keep], value=out.value[keep]
+        )
+        batch = batch.index(keep)
     fighter_valid = batch.obs["fighter_valid"]
     advantages = batch.advantages
     if config.normalize_advantage and len(advantages) > 1:

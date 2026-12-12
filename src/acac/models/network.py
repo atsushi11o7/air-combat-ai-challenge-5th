@@ -36,6 +36,8 @@ class ModelConfig:
         range_mask: 目標が今の速度のまま飛び続けたときの射程(Rmax)の外にいる航跡を、射撃目標に
             選べなくする(観測の ``target_in_range``)。射程の外からの発射は当たりにくく(約6〜8%)、
             それで序盤に弾を撃ち尽くして引き分けになっていた。
+        memory_size: 機体ごとの記憶(LSTM の隠れ状態)の次元。0 なら記憶を持たない。観測は1時点だけで、
+            レーダの覆域の外に出た敵や、確率的な探知で一時的に見えなくなった敵を覚えていられないため。
     """
 
     d_model: int = 128
@@ -47,6 +49,7 @@ class ModelConfig:
     yaw_bins: int = 21
     privileged_dims: dict[str, int] = field(default_factory=dict)
     range_mask: bool = False
+    memory_size: int = 0
 
 
 @dataclass
@@ -58,12 +61,15 @@ class PolicyOutput:
         accel: (B, 機体, 2)。加減速の Beta 分布の (α, β)。
         target: (B, 機体, 射撃目標)。射撃目標の logit。選べない選択肢は ILLEGAL_LOGIT。
         value: (B,)。陣営の価値。特権情報を渡したときだけ入る。
+        state: (B, 2, 機体, memory_size)。次の時刻に渡す記憶(LSTM の h と c)。記憶を持つときだけ入る。
+            系列で計算したときは、各系列の最後の時刻の後の記憶。
     """
 
     yaw: torch.Tensor
     accel: torch.Tensor
     target: torch.Tensor
     value: torch.Tensor | None = None
+    state: torch.Tensor | None = None
 
 
 def _leaves(tree, prefix=()):
@@ -262,6 +268,14 @@ class PolicyNetwork(nn.Module):
         self.own_slice, self.track_slice = offsets["own"], offsets["track"]
 
         self.query_proj = nn.Linear(d, d)
+        self.memory_cell = None
+        if config.memory_size > 0:
+            # 機体ごとの query を LSTM に通し、出力を query に足す。足す線形層を0で初期化するので、
+            # 記憶を持たないネットワークの重みを読み込んだ直後は、記憶がないときと出力が一致する
+            self.memory_cell = nn.LSTMCell(d, config.memory_size)
+            self.memory_out = nn.Linear(config.memory_size, d)
+            nn.init.zeros_(self.memory_out.weight)
+            nn.init.zeros_(self.memory_out.bias)
         self.decoder = nn.ModuleList(DecoderLayer(config) for _ in range(config.decoder_layers))
         self.decoder_norm = nn.LayerNorm(d)
 
@@ -280,8 +294,56 @@ class PolicyNetwork(nn.Module):
             self.privileged_norm = nn.LayerNorm(d)
             self.value_head = _mlp(3 * d, d, 1)
 
+    def initial_state(self, batch: int, device=None) -> torch.Tensor | None:
+        """試合の始めの記憶(ゼロ)。
+
+        Args:
+            batch: バッチの大きさ。
+            device: テンソルを置くデバイス。
+
+        Returns:
+            (batch, 2, 機体, memory_size) のゼロ。記憶を持たないときは None。
+        """
+        if self.memory_cell is None:
+            return None
+        return torch.zeros(batch, 2, spec.NUM_FIGHTERS, self.config.memory_size, device=device)
+
+    def _remember(
+        self, query: torch.Tensor, state: torch.Tensor | None, sequence_length: int | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """query を LSTM に通して記憶を更新し、記憶の出力を足した query を返す。
+
+        Args:
+            query: (N, 機体, d_model)。系列のときは N = 系列の数 × sequence_length で、各系列の
+                時刻が連続して並ぶ。
+            state: (系列の数, 2, 機体, memory_size)。None ならゼロ。
+            sequence_length: 系列の長さ。None なら1時刻だけ進める。
+
+        Returns:
+            記憶を足した query と、最後の時刻の後の記憶。
+        """
+        steps = sequence_length or 1
+        count, fighters, d = query.shape[0] // steps, query.shape[1], query.shape[2]
+        if state is None:
+            state = self.initial_state(count, query.device)
+        h = state[:, 0].reshape(count * fighters, -1).to(query.dtype)
+        c = state[:, 1].reshape(count * fighters, -1).to(query.dtype)
+        sequence = query.view(count, steps, fighters, d)
+        outputs = []
+        for t in range(steps):
+            h, c = self.memory_cell(sequence[:, t].reshape(count * fighters, d), (h, c))
+            outputs.append(h.view(count, fighters, -1))
+        hidden = torch.stack(outputs, dim=1).reshape(count * steps, fighters, -1)
+        new_state = torch.stack([h.view(count, fighters, -1), c.view(count, fighters, -1)], dim=1)
+        return query + self.memory_out(hidden), new_state
+
     def forward(
-        self, obs: dict, privileged: dict | None = None, detach_value_input: bool = False
+        self,
+        obs: dict,
+        privileged: dict | None = None,
+        detach_value_input: bool = False,
+        state: torch.Tensor | None = None,
+        sequence_length: int | None = None,
     ) -> PolicyOutput:
         """観測から行動の分布のパラメータと価値を出す。
 
@@ -291,6 +353,10 @@ class PolicyNetwork(nn.Module):
                 (B, 枠, 特徴量) と (B, 枠)。None なら価値を出さない。
             detach_value_input: True なら、価値の計算に使う State Encoder の出力を切り離す。
                 価値の損失の勾配が Actor と共有の Encoder に流れなくなる(価値のウォームアップ用)。
+            state: 前の時刻の記憶 (系列の数, 2, 機体, memory_size)。None ならゼロ(試合の始め)。
+                記憶を持たないネットワークでは無視する。
+            sequence_length: 観測を系列として扱うときの長さ。観測は系列ごとに時刻順に並べ、
+                B = 系列の数 × sequence_length にする。None なら各観測を1時刻として扱う。
 
         Returns:
             行動の分布のパラメータと価値。
@@ -308,6 +374,9 @@ class PolicyNetwork(nn.Module):
         # 全機が撃墜されていると key が空になり NaN になるので、そのときは mask しない
         query_pad = ~fighter_valid & fighter_valid.any(dim=1, keepdim=True)
         query = self.query_proj(memory[:, self.own_slice])
+        new_state = None
+        if self.memory_cell is not None:
+            query, new_state = self._remember(query, state, sequence_length)
         for layer in self.decoder:
             query = layer(query, query_pad, memory, ~valid)
         query = self.decoder_norm(query)
@@ -337,7 +406,7 @@ class PolicyNetwork(nn.Module):
                 [shared[:, 0], _masked_mean(shared, valid), _masked_mean(p, p_valid)], dim=-1
             )
             value = self.value_head(features).squeeze(-1).float()
-        return PolicyOutput(yaw=yaw, accel=accel, target=target, value=value)
+        return PolicyOutput(yaw=yaw, accel=accel, target=target, value=value, state=new_state)
 
 
 def value_parameters(model: PolicyNetwork) -> list[nn.Parameter]:

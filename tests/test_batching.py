@@ -14,7 +14,7 @@ class EchoPolicy:
         self.tag = tag
         self.calls = 0
 
-    def act(self, observations):
+    def act(self, observations, keys=None):
         self.calls += 1
         return [(self.tag, obs) for obs in observations]
 
@@ -77,9 +77,9 @@ def test_two_checkpoint_players_share_batches(checkpoint):
     calls = []
     original = policy.act
 
-    def act(observations):
+    def act(observations, keys=None):
         calls.append(len(observations))
-        return original(observations)
+        return original(observations, keys)
 
     policy.act = act
     entrant = Entrant("token", "a", policy)

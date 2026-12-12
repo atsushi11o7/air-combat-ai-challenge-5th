@@ -49,6 +49,15 @@ league:
   pool: 0.3
   anchor: 0.2
   pool_size: 20
+# 機体ごとの記憶(LSTM、models/network.py の ModelConfig.memory_size)。記憶を持たないチェックポイント
+# から始めるときは記憶を足す。null なら初期値のチェックポイントの設定のまま、0 なら記憶なし(記憶を持つ
+# チェックポイントは 0 では読めない)。再開(resume)では last.pt の構造のまま続け、この値は使わない。
+# 軌跡は sequence_length ステップずつの系列に区切り、前に burn_in ステップを足して学習する。burn-in は
+# 損失には入れないが、勾配は後ろの系列の損失から記憶を通って burn-in の区間まで流れる
+memory:
+  size: 128
+  sequence_length: 32
+  burn_in: 16
 # 射程(目標が今の速度のまま飛び続けたときの Rmax)の外の航跡を射撃目標に選べなくする
 # (models/network.py の ModelConfig.range_mask)。null なら初期値のチェックポイントの設定のまま
 range_mask: null
