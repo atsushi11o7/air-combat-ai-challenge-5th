@@ -26,6 +26,8 @@ class Trajectory:
         losses: 試合を通して撃墜された自陣営の戦闘機の数(ログ用)。
         shaping: 試合を通した途中の報酬の合計(重みを掛ける前。ログ用)。
         shaping_terms: ``shaping`` の報酬のモデルごとの内訳(ログ用)。
+        penalty_loss: 失格への追加の報酬(ログ用)。これがあると両陣営の報酬の和が0でなくなるので、
+            公式の得点とは別に残す。
     """
 
     observations: list[dict] = field(default_factory=list)
@@ -39,6 +41,7 @@ class Trajectory:
     losses: int = 0
     shaping: float = 0.0
     shaping_terms: dict[str, float] = field(default_factory=dict)
+    penalty_loss: float = 0.0
 
     def __len__(self) -> int:
         return len(self.rewards)

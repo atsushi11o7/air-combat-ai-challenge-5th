@@ -41,6 +41,9 @@ warmup:
 shaping:
   weight: 0.25
   decay_updates: null
+# 場外ペナルティの累積で失格した陣営に、試合の得点(勝敗の差 ±0.5)に加えて与える報酬(負の値で罰)。
+# 失格は撃破による負けと同じ得点だが、場外に出ない相手(BenchMark)との差が大きいので重くできる
+penalty_loss_reward: 0.0
 league:
   self_play: 0.5
   pool: 0.3

@@ -68,10 +68,11 @@ def test_shaping_weight_decays_to_zero():
 
 
 def test_collect_metrics_counts_decided_matches_and_matches_with_kills():
-    def result(winner, alive):
+    def result(winner, alive, end_reason="TIMEUP"):
         return {
             "winner": winner,
             "alive": alive,
+            "end_reason": end_reason,
             "elapsed": 1800.0,
             "side": "Blue",
             "opponent": SELF_PLAY,
@@ -79,17 +80,21 @@ def test_collect_metrics_counts_decided_matches_and_matches_with_kills():
         }
 
     collected = Collected(
-        trajectories=[Trajectory()],
+        trajectories=[Trajectory(), Trajectory(penalty_loss=-0.5)],
         results=[
             result("Draw", {"Blue": 4, "Red": 4}),
             result("Draw", {"Blue": 4, "Red": 3}),
-            result("Blue", {"Blue": 2, "Red": 1}),
-            result("Red", {"Blue": 4, "Red": 4}),
+            result("Blue", {"Blue": 2, "Red": 1}, "ELIMINATION"),
+            result("Red", {"Blue": 4, "Red": 4}, "PENALTY"),
         ],
     )
     metrics = train._collect_metrics(collected)
     assert metrics["decided_rate"] == 0.5
     assert metrics["kill_match_rate"] == 0.5
+    assert metrics["end_elimination_rate"] == 0.25
+    assert metrics["end_penalty_rate"] == 0.25
+    assert metrics["end_timeup_rate"] == 0.5
+    assert metrics["penalty_loss_per_match"] == -0.25
 
 
 # --- 学習ループ ---

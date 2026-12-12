@@ -159,6 +159,8 @@ def _collect_metrics(collected) -> dict[str, float]:
     # 軌跡ごとの最小・最大、報酬のモデルごとの平均、大きさの上位の軌跡の内訳も残す
     shaping = np.array([t.shaping for t in trajectories])
     metrics["shaping_per_match"] = float(shaping.mean())
+    # 失格への追加の報酬(学習の陣営1つあたり)。公式の得点には入らない
+    metrics["penalty_loss_per_match"] = float(np.mean([t.penalty_loss for t in trajectories]))
     metrics["shaping_min"] = float(shaping.min())
     metrics["shaping_max"] = float(shaping.max())
     models = sorted({m for t in trajectories for m in t.shaping_terms})
@@ -185,6 +187,11 @@ def _collect_metrics(collected) -> dict[str, float]:
     metrics["kill_match_rate"] = float(
         np.mean([any(r["alive"][t] < NUM_FIGHTERS for t in TEAMS) for r in results])
     )
+    # 学習の試合の終わり方。場外の失格(PENALTY)が減っているかを見る
+    for reason in ("ELIMINATION", "PENALTY", "TIMEUP"):
+        metrics[f"end_{reason.lower()}_rate"] = float(
+            np.mean([r["end_reason"] == reason for r in results])
+        )
     metrics["failures"] = collected.failures
     return metrics
 
@@ -355,6 +362,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 opponents=league.opponents(config["matches_per_update"], rng),
                 seed=config["seed"] * 1_000_003 + index,
                 shaping_weight=weight,
+                penalty_loss_reward=config.get("penalty_loss_reward", 0.0),
                 log=_quiet,
             )
             return weight
@@ -501,6 +509,7 @@ def _format(r: dict[str, Any]) -> str:
         f"[{r['update']}] {r['phase']} {r['samples']} 件 {scores} "
         f"撃墜 {r['kills_per_match']:.2f} 被撃墜 {r['losses_per_match']:.2f} "
         f"決着 {r['decided_rate']:.0%} 撃墜あり {r['kill_match_rate']:.0%} "
+        f"失格 {r.get('end_penalty_rate', 0.0):.0%}(罰 {r.get('penalty_loss_per_match', 0.0):.3f}) "
         f"途中の報酬 {r['shaping_per_match']:.2f}×{r['shaping_weight']:g} "
         f"価値 {r['value_loss']:.4f} EV {r['explained_variance']:.2f}"
     )

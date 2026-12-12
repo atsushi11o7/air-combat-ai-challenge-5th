@@ -24,6 +24,19 @@ SELF_PLAY = "self"
 LEARNER_PLAYER = "token"
 
 
+def disqualified(result: dict[str, Any], team: str) -> bool:
+    """場外ペナルティの累積で失格したか。双方失格(引き分け)なら両陣営とも失格とみなす。
+
+    Args:
+        result: ワーカーの試合の結果(``end_reason`` と ``winner``)。
+        team: 陣営。
+
+    Returns:
+        失格したなら True。
+    """
+    return result["end_reason"] == "PENALTY" and result["winner"] != team
+
+
 class MatchRecorder:
     """1試合分の、学習中のモデルの陣営ごとの記録係。
 
@@ -34,14 +47,19 @@ class MatchRecorder:
     Args:
         teams: 学習中のモデルが動かす陣営。
         shaping_weight: 途中の報酬(ワーカーの出力の events の ``shaping``)に掛ける重み。
+        penalty_loss_reward: 場外ペナルティの累積で失格した陣営に、試合の得点に加えて与える報酬
+            (負の値で罰)。双方失格の引き分けでは両陣営に与える。
 
     Attributes:
         trajectories: 陣営ごとの記録。
     """
 
-    def __init__(self, teams: list[str], shaping_weight: float = 0.0):
+    def __init__(
+        self, teams: list[str], shaping_weight: float = 0.0, penalty_loss_reward: float = 0.0
+    ):
         self.teams = list(teams)
         self.shaping_weight = shaping_weight
+        self.penalty_loss_reward = penalty_loss_reward
         self.trajectories = {team: Trajectory() for team in self.teams}
 
     def receive(self, output: StepOutput):
@@ -64,6 +82,9 @@ class MatchRecorder:
             for model, value in events.get("shaping_terms", {}).items():
                 trajectory.shaping_terms[model] = trajectory.shaping_terms.get(model, 0.0) + value
             reward = output.rewards[team] + self.shaping_weight * events["shaping"]
+            if output.done and output.result is not None and disqualified(output.result, team):
+                reward += self.penalty_loss_reward
+                trajectory.penalty_loss += self.penalty_loss_reward
             if trajectory.rewards:
                 trajectory.rewards[-1] += reward
             elif reward != 0.0:
@@ -214,6 +235,7 @@ def collect(
     opponents: list[Entrant | str],
     seed: int,
     shaping_weight: float = 0.0,
+    penalty_loss_reward: float = 0.0,
     max_wait: float = 0.005,
     log=print,
 ) -> Collected:
@@ -227,6 +249,7 @@ def collect(
         opponents: 試合ごとの相手(``make_cards`` を参照)。
         seed: 対戦カードの seed。
         shaping_weight: 途中の報酬の重み。0のときはワーカーで途中の報酬を計算しない。
+        penalty_loss_reward: 失格した陣営への追加の報酬(``MatchRecorder`` を参照)。
         max_wait: 観測をまとめるとき、最初の1件が届いてから待つ秒数の上限。
         log: 途中経過を出す関数。
 
@@ -257,7 +280,7 @@ def collect(
     def start(index):
         card = pending.pop()
         running[index] = card
-        recorders[index] = MatchRecorder(card["learner_teams"], shaping_weight)
+        recorders[index] = MatchRecorder(card["learner_teams"], shaping_weight, penalty_loss_reward)
         episodes[index] = episodes.get(index, -1) + 1
         steps[index] = 0
         env.reset(

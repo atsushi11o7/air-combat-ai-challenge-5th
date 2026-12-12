@@ -84,6 +84,42 @@ def test_shaping_reward_goes_to_previous_step():
     np.testing.assert_allclose(advantages, [0.1 + 0.81 * 0.3, 0.9 * 0.3, 0.3])
 
 
+def _final(rewards, end_reason, winner):
+    output = _output(rewards, done=True)
+    output.result = {"end_reason": end_reason, "winner": winner}
+    return output
+
+
+@pytest.mark.parametrize(
+    ("end_reason", "winner", "expected"),
+    [
+        # 失格した側(Red)にだけ追加の罰が付く
+        ("PENALTY", "Blue", {"Blue": 0.2, "Red": -0.2 - 0.5}),
+        # 双方失格の引き分けは両方に付く
+        ("PENALTY", "Draw", {"Blue": 0.0 - 0.5, "Red": 0.0 - 0.5}),
+        # 撃破による負けと時間切れには付かない
+        ("ELIMINATION", "Blue", {"Blue": 0.2, "Red": -0.2}),
+        ("TIMEUP", "Draw", {"Blue": 0.0, "Red": 0.0}),
+    ],
+)
+def test_penalty_loss_reward_goes_only_to_disqualified_team(end_reason, winner, expected):
+    recorder = MatchRecorder(["Blue", "Red"], penalty_loss_reward=-0.5)
+    _record(recorder, "Blue", 2)
+    _record(recorder, "Red", 2)
+    base = {"Blue": 0.2, "Red": -0.2} if winner == "Blue" else {"Blue": 0.0, "Red": 0.0}
+    recorder.receive(_final(base, end_reason, winner))
+    for team, value in expected.items():
+        assert recorder.trajectories[team].rewards == pytest.approx([0.0, value])
+        assert recorder.trajectories[team].penalty_loss == pytest.approx(value - base[team])
+
+
+def test_penalty_loss_reward_defaults_to_zero():
+    recorder = MatchRecorder(["Red"])
+    _record(recorder, "Red")
+    recorder.receive(_final({"Red": -0.2}, "PENALTY", "Blue"))
+    assert recorder.trajectories["Red"].rewards == pytest.approx([-0.2])
+
+
 def test_reward_before_first_action_is_rejected():
     recorder = MatchRecorder(["Red"])
     with pytest.raises(ValueError):
