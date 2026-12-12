@@ -146,6 +146,60 @@ def test_load_initial_model_adds_critic_and_keeps_actor(tmp_path):
         torch.testing.assert_close(model.get_parameter(name), param)
 
 
+class _NoEnv:
+    """ワーカーを立ち上げない VecEnv の代わり(更新0回の run で、準備の部分だけを確かめる)。"""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.mark.parametrize("separate_anchor", [False, True])
+def test_anchor_checkpoint_is_separate_from_init(tmp_path, monkeypatch, separate_anchor):
+    init_model = _bc_checkpoint(tmp_path / "init.pt")
+    torch.manual_seed(1)
+    other = PolicyNetwork(ModelConfig(**SMALL))
+    torch.save(
+        {"model_config": asdict(other.config), "state_dict": other.state_dict()},
+        tmp_path / "anchor.pt",
+    )
+    initial = {}
+    real_load_initial_model = train.load_initial_model
+
+    def recording_load_initial_model(path, device):
+        initial["path"] = path
+        initial["model"], initial["reference"] = real_load_initial_model(path, device)
+        return initial["model"], initial["reference"]
+
+    leagues = []
+
+    def recording_league(config, anchor, factory):
+        leagues.append(anchor)
+        return League(config, anchor, factory)
+
+    monkeypatch.setattr(train, "VecEnv", _NoEnv)
+    monkeypatch.setattr(train, "load_initial_model", recording_load_initial_model)
+    monkeypatch.setattr(train, "League", recording_league)
+    config = _config(tmp_path / "init.pt", updates=0)
+    config["anchor"] = str(tmp_path / "anchor.pt") if separate_anchor else None
+    run(config, tmp_path / "out", log=lambda *_: None)
+
+    # 初期の重みと L2 の罰の基準は、anchor を分けても init のまま
+    assert initial["path"] == tmp_path / "init.pt"
+    for name, param in init_model.named_parameters():
+        assert torch.equal(initial["reference"][name].cpu(), param.detach())
+    # anchor(相手の割合と、昇格の条件の比較相手)は anchor を指定したときだけそのチェックポイント
+    expected = other if separate_anchor else init_model
+    anchor_state = leagues[0].policy.model.state_dict()
+    for name, value in expected.state_dict().items():
+        assert torch.equal(anchor_state[name].cpu(), value)
+
+
 @pytest.mark.parametrize("async_collect", [False, True])
 def test_training_loop_warms_up_resumes_and_evaluates(tmp_path, async_collect):
     bc = _bc_checkpoint(tmp_path / "bc.pt")

@@ -301,7 +301,10 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     critic_update_config = UpdateConfig(**{**config["update"], **config["warmup"]["update"]})
     optimizer = torch.optim.Adam(model.parameters(), lr=config["lr"])
     critic_optimizer = torch.optim.Adam(value_parameters(model), lr=config["warmup"]["lr"])
-    anchor = Entrant("token", ANCHOR, NeuralPolicy.load(init, device))
+    # anchor は既定では初期値と同じ。別のチェックポイントを指定すると、初期値(と L2 の罰の基準)とは
+    # 別のモデルを、相手の割合と昇格の条件の anchor にする
+    anchor_path = Path(config["anchor"]) if config.get("anchor") else init
+    anchor = Entrant("token", ANCHOR, NeuralPolicy.load(anchor_path, device))
     league = League(
         LeagueConfig(**config["league"]),
         anchor,
