@@ -1,0 +1,35 @@
+# BC の学習の設定。python -m acac.training.bc.train name=<名前> で、値は key=value で上書きできる
+name: debug
+# data/processed/bc/<data>/ の教師データ
+data: bench200v2
+# 学習用と検証用の分け方(データの保存先の split.json に固定される)
+val_fraction: 0.1
+split_seed: 0
+seed: 0
+device: cuda
+epochs: 20
+batch_size: 1024
+lr: 3.0e-4
+weight_decay: 0.01
+warmup_steps: 500
+grad_clip: 1.0
+model:
+  d_model: 128
+  num_heads: 4
+  ffn_dim: 512
+  encoder_layers: 3
+  decoder_layers: 2
+  # 旋回率の選択肢の数(-1〜+1 を 0.1 刻み)
+  yaw_bins: 21
+loss:
+  # 加減速の目標の Beta 分布(指令の平均 +0.43、減速の確率 約16%)
+  accel_target: [3.0, 1.2]
+  accel_weight: 1.0
+  target_weight: 1.0
+  fire_weight: 1.0
+
+hydra:
+  run:
+    dir: ${acac_interim:}/bc/${name}/${now:%Y%m%d-%H%M%S}
+  job:
+    chdir: false

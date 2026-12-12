@@ -1,0 +1,5 @@
+/* シミュレータは libstdc++ のこの版の記号を参照する(nm -D libCore.so で確認) */
+GLIBCXX_3.4.18 {
+    global: _ZNSt13random_device9_M_getvalEv;
+    local: *;
+};

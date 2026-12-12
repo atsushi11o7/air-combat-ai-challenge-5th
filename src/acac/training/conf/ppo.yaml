@@ -1,0 +1,80 @@
+# PPO の学習の設定。python -m acac.training.ppo.train name=<名前> で、値は key=value で上書きできる
+# 続きから再開するときは resume=<実行ディレクトリ>(その中の last.pt から再開し、同じ場所に書く)
+name: debug
+resume: null
+# 初期値にするチェックポイント(anchor と、L2 の罰の基準にもする)。BC のほか、PPO の best.pt も
+# 指定できる(途中の報酬ありの学習の結果から、途中の報酬なしの学習を始めるときなど)
+init: ${acac_interim:}/bc/yaw21_w10/20261209-033040/best.pt
+# anchor(相手の割合と昇格の条件)にするチェックポイント。null なら init と同じ
+anchor: null
+seed: 0
+device: cuda
+# 物理8コアで、収集が最も速かった数(16: 772、20: 849、24: 844 steps/s。実測)
+num_workers: 20
+# 1つのワーカーで続けて回す試合数の上限(ワーカーのメモリが1試合ごとに約3MB 増え続けるので作り直す)
+worker_max_matches: 20
+updates: 1000
+matches_per_update: 64
+gamma: 0.999
+lam: 1.0
+lr: 1.0e-5
+update:
+  epochs: 4
+  # 4096 では逆伝播のために保持する値だけで約8.5GB になり、GPU(16GB)がほぼ埋まった
+  minibatch_size: 2048
+  grad_clip: 1.0
+loss:
+  clip: 0.2
+  value_weight: 0.5
+  entropy_weight: 0.0
+  # BC の重みからの距離の2乗の係数(Actor の部分だけ)
+  reference_weight: 1.0e-3
+  normalize_advantage: true
+# 最初の数回は Critic だけを学習する(BC では Critic を学習していないため)
+warmup:
+  updates: 5
+  lr: 3.0e-4
+  update: {}
+# 途中の報酬(初級セミナー教材の SeminarShaping01 / 02。training/env/shaping.py)に掛ける重み。
+# 試合の得点(±0.5)との比をセミナー(勝敗 ±2)と揃えて 0.25。weight: 0 で試合の得点だけになる。
+# decay_updates: null なら重みを変えない。数を指定すると、その回数の更新で直線的に0にする
+shaping:
+  weight: 0.25
+  decay_updates: null
+# 場外ペナルティの累積で失格した陣営に、試合の得点(勝敗の差 ±0.5)に加えて与える報酬(負の値で罰)。
+# 失格は撃破による負けと同じ得点だが、場外に出ない相手(BenchMark)との差が大きいので重くできる
+penalty_loss_reward: 0.0
+league:
+  self_play: 0.5
+  pool: 0.3
+  anchor: 0.2
+  pool_size: 20
+# 射程(目標が今の速度のまま飛び続けたときの Rmax)の外の航跡を射撃目標に選べなくする
+# (models/network.py の ModelConfig.range_mask)。null なら初期値のチェックポイントの設定のまま
+range_mask: null
+# 収集の推論の forward を CUDA Graphs で記録して再生する(training/ppo/graphed.py)
+cuda_graphs: true
+# 次の更新の収集を、今の更新(バッチ作り・PPO の更新)の間に別スレッドで回す(training/ppo/collector.py)。
+# 収集の途中で重みが新しくなるので、記録の一部は1回前の重みのものになる。評価の前の更新では回さない
+async_collect: false
+snapshot_every: 10
+eval:
+  every: 10
+  # ワーカー数の倍数にすると巡回に空きが出ない。20試合では、同じモデルどうしでも平均得点が
+  # 0.47〜0.59 と振れ、更新ごとの比較ができなかった(同じカードで u40 / u60 / u70 を戦わせ直した実測)
+  matches: 60
+  # 昇格の条件を満たしたら、別のカード(seed + 1)のこの試合数で確かめ直す。null なら確かめない
+  confirm_matches: 64
+  # 評価のカードは毎回同じにする
+  seed: 12345
+  # 昇格の条件(今のモデルから見た平均得点)
+  promote_vs_best: 0.55
+  promote_vs_anchor: 0.60
+  # 記録だけする相手
+  benchmarks: [benchmark_fixed]
+
+hydra:
+  run:
+    dir: ${acac_interim:}/ppo/${name}/${now:%Y%m%d-%H%M%S}
+  job:
+    chdir: false
