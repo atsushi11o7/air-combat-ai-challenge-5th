@@ -5,7 +5,7 @@ import pytest
 import torch
 from test_network import PRIVILEGED_DIMS, _observation, _privileged
 
-from acac.models.network import ModelConfig, PolicyNetwork, collate
+from acac.models.network import ModelConfig, PolicyNetwork, collate, log_prob, sample
 from acac.policies.neural import NeuralPolicy
 from acac.training.ppo.buffer import Trajectory, build_batch, make_sequences
 from acac.training.ppo.losses import LossConfig
@@ -202,3 +202,146 @@ def test_ppo_update_trains_memory_on_sequences():
     # 変更前の重みで集めた記録なので、最初のミニバッチでは確率の比がほぼ1
     assert metrics["approx_kl"] < 1.0
     assert not torch.allclose(model.memory_out.weight, before)
+
+
+def test_action_memory_from_plain_checkpoint_matches_network_without_memory():
+    # 記憶を持たないチェックポイント(u170 など)に、前の行動つきの記憶を足した直後は出力が一致する
+    plain = _model(0)
+    acting = _model(32, memory_action=True)
+    missing, unexpected = acting.load_state_dict(plain.state_dict(), strict=False)
+    assert not unexpected
+    assert all(name.startswith("memory_") for name in missing)
+    assert acting.memory_cell.input_size == 32 + acting.config.action_features
+    obs = collate(_observations(6))
+    privileged = _privileged(6)
+    state = torch.randn(6, 3, 4, 32)
+    with torch.no_grad():
+        _assert_same(plain(obs, privileged), acting(obs, privileged, state=state))
+
+
+def test_previous_action_changes_output():
+    model = _model(32, memory_action=True)
+    _randomize_memory_output(model)
+    obs = collate(_observations(1))
+    with torch.no_grad():
+        first = model(obs)
+        turn_left = {
+            "yaw": torch.zeros(1, 4, dtype=torch.long),
+            "motion": torch.zeros(1, 4, 2),
+            "target": torch.zeros(1, 4, dtype=torch.long),
+        }
+        turn_right = dict(turn_left, yaw=torch.full((1, 4), 20, dtype=torch.long))
+        left = model(obs, state=model.with_action(first.state, turn_left))
+        right = model(obs, state=model.with_action(first.state, turn_right))
+    # 記憶 (h, c) は同じで、前の行動だけが違う
+    torch.testing.assert_close(
+        model.with_action(first.state, turn_left)[:, :2],
+        model.with_action(first.state, turn_right)[:, :2],
+    )
+    assert not torch.allclose(left.yaw, right.yaw)
+
+
+def test_action_features_encode_yaw_accel_and_fire():
+    model = _model(32, memory_action=True)
+    action = {
+        "yaw": torch.tensor([[0, 10, 20, 3]]),
+        "motion": torch.tensor([[[0.0, -1.0], [0.0, 0.5], [0.0, 1.0], [0.0, 0.0]]]),
+        "target": torch.tensor([[0, 2, 0, 5]]),
+    }
+    features = model.action_features(action)
+    assert features.shape == (1, 4, model.config.action_features)
+    assert features[0, :, :21].argmax(-1).tolist() == [0, 10, 20, 3]
+    assert features[0, :, 21].tolist() == [-1.0, 0.5, 1.0, 0.0]
+    assert features[0, :, 22].tolist() == [0.0, 1.0, 0.0, 1.0]
+
+
+def test_collected_log_probs_are_reproduced_by_sequence_training():
+    # 収集では1ステップずつ前の行動を記憶に書き込み、学習では系列の中の1つ前の行動を使う。
+    # 両者が一致していれば、学習で計算し直した log prob は収集のときの値と一致する
+    model = _model(32, memory_action=True)
+    _randomize_memory_output(model)
+    learner = Learner(model, "cpu")
+    recorder = MatchRecorder(["Red"], sequence=(4, 2))
+    for i, obs in enumerate(_observations(11)):
+        privileged = _privileged_step()
+        out = learner.act([obs], [privileged], [(("w", "Red"), 0)])[0]
+        recorder.record(
+            "Red", obs, privileged, out["action"], out["log_prob"], out["value"], out["state"]
+        )
+        recorder.trajectories["Red"].rewards[-1] = 0.1 * (i % 3)
+    recorder.trajectories["Red"].complete = True
+    batch, _ = build_batch(
+        list(recorder.trajectories.values()), 0.99, 0.95, sequence=(4, 2), memory_shape=(3, 4, 32)
+    )
+    seq = batch.sequences
+    width = seq.index.shape[1]
+    mini = batch.index(seq.index.reshape(-1))
+    with torch.no_grad():
+        out = model(
+            mini.obs, mini.privileged, state=seq.state, sequence_length=width, actions=mini.actions
+        )
+        logp = log_prob(out, mini.actions, mini.obs["fighter_valid"])
+    keep = seq.loss_mask.reshape(-1)
+    torch.testing.assert_close(logp[keep], mini.old_log_probs[keep], rtol=1e-4, atol=1e-4)
+
+
+def test_sequence_forward_with_actions_matches_step_by_step():
+    model = _model(32, memory_action=True)
+    _randomize_memory_output(model)
+    sequences, steps = 3, 5
+    observations = _observations(sequences * steps)
+    state = model.initial_state(sequences)
+    torch.manual_seed(3)
+    step_outputs, actions = [], []
+    with torch.no_grad():
+        for t in range(steps):
+            rows = [s * steps + t for s in range(sequences)]
+            out = model(collate([observations[r] for r in rows]), state=state)
+            action = sample(out)
+            state = model.with_action(out.state, action)
+            step_outputs.append(out)
+            actions.append(action)
+        # 系列ごとに時刻順に並べ直す
+        ordered = {
+            k: torch.stack([a[k] for a in actions], dim=1).reshape(sequences * steps, *v.shape[1:])
+            for k, v in actions[0].items()
+        }
+        whole = model(
+            collate(observations),
+            state=model.initial_state(sequences),
+            sequence_length=steps,
+            actions=ordered,
+        )
+    for t, out in enumerate(step_outputs):
+        rows = [s * steps + t for s in range(sequences)]
+        torch.testing.assert_close(out.yaw, whole.yaw[rows])
+        torch.testing.assert_close(out.accel, whole.accel[rows])
+    torch.testing.assert_close(state, whole.state)
+
+
+def test_load_initial_model_action_memory(tmp_path):
+    from dataclasses import asdict
+
+    from acac.training.ppo.train import load_initial_model
+
+    def save(model, name):
+        torch.save(
+            {"model_config": asdict(model.config), "state_dict": model.state_dict()},
+            tmp_path / name,
+        )
+
+    # 学習の初期値と同じく、Critic を持たないチェックポイント(Critic は読み込みで足す)
+    save(PolicyNetwork(ModelConfig(**SMALL)), "plain.pt")
+    save(PolicyNetwork(ModelConfig(**SMALL, memory_size=32)), "memory.pt")
+    cpu = torch.device("cpu")
+    model, _ = load_initial_model(tmp_path / "plain.pt", cpu, memory_size=32, memory_action=True)
+    assert model.remembers_action
+    assert model.memory_out.weight.abs().sum() == 0
+    # 記憶を持たないネットワークには前の行動を足さない
+    model, _ = load_initial_model(tmp_path / "plain.pt", cpu, memory_action=True)
+    assert model.memory_cell is None and not model.remembers_action
+    # 記憶を持つチェックポイントは、LSTM の入力の次元が変わるので前の行動の有無を変えられない
+    with pytest.raises(ValueError, match="前の行動"):
+        load_initial_model(tmp_path / "memory.pt", cpu, memory_action=True)
+    model, _ = load_initial_model(tmp_path / "memory.pt", cpu)
+    assert model.memory_cell is not None and not model.remembers_action

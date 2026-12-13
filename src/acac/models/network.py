@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from torch import nn
 from torch.distributions import Beta, Categorical
+from torch.nn import functional as F
 
 from ..agents import obs_spec as spec
 
@@ -38,6 +39,10 @@ class ModelConfig:
             それで序盤に弾を撃ち尽くして引き分けになっていた。
         memory_size: 機体ごとの記憶(LSTM の隠れ状態)の次元。0 なら記憶を持たない。観測は1時点だけで、
             レーダの覆域の外に出た敵や、確率的な探知で一時的に見えなくなった敵を覚えていられないため。
+        memory_action: 前の時刻の自機の行動(旋回率の選択肢・加減速・撃ったか)を、query につなげて
+            LSTM の入力にする。
+            行動は確率的に選ぶので、どれが選ばれたかは観測からも記憶からも分からない。機体の応答の
+            遅れの間は、向きや速度からも命令が分からない。記憶を持つときだけ使える。
     """
 
     d_model: int = 128
@@ -50,6 +55,12 @@ class ModelConfig:
     privileged_dims: dict[str, int] = field(default_factory=dict)
     range_mask: bool = False
     memory_size: int = 0
+    memory_action: bool = False
+
+    @property
+    def action_features(self) -> int:
+        """前の時刻の行動の特徴量の数(旋回率の選択肢の one-hot、加減速、撃ったか)。"""
+        return self.yaw_bins + 2
 
 
 @dataclass
@@ -62,7 +73,9 @@ class PolicyOutput:
         target: (B, 機体, 射撃目標)。射撃目標の logit。選べない選択肢は ILLEGAL_LOGIT。
         value: (B,)。陣営の価値。特権情報を渡したときだけ入る。
         state: (B, 2, 機体, memory_size)。次の時刻に渡す記憶(LSTM の h と c)。記憶を持つときだけ入る。
-            系列で計算したときは、各系列の最後の時刻の後の記憶。
+            系列で計算したときは、各系列の最後の時刻の後の記憶。``memory_action`` のときは3行目に
+            前の時刻の行動を持ち (B, 3, 機体, memory_size)、1時刻だけ進めたときは行動を選んだ後に
+            ``PolicyNetwork.with_action`` で書き込む。
     """
 
     yaw: torch.Tensor
@@ -269,10 +282,15 @@ class PolicyNetwork(nn.Module):
 
         self.query_proj = nn.Linear(d, d)
         self.memory_cell = None
+        # 前の時刻の行動を、query につなげて LSTM の入力にする(記憶を持つときだけ)
+        self.remembers_action = config.memory_size > 0 and config.memory_action
+        if self.remembers_action and config.memory_size < config.action_features:
+            raise ValueError("前の行動を入れるには memory_size が行動の特徴量の数以上であること")
         if config.memory_size > 0:
             # 機体ごとの query を LSTM に通し、出力を query に足す。足す線形層を0で初期化するので、
             # 記憶を持たないネットワークの重みを読み込んだ直後は、記憶がないときと出力が一致する
-            self.memory_cell = nn.LSTMCell(d, config.memory_size)
+            inputs = d + (config.action_features if self.remembers_action else 0)
+            self.memory_cell = nn.LSTMCell(inputs, config.memory_size)
             self.memory_out = nn.Linear(config.memory_size, d)
             nn.init.zeros_(self.memory_out.weight)
             nn.init.zeros_(self.memory_out.bias)
@@ -302,22 +320,65 @@ class PolicyNetwork(nn.Module):
             device: テンソルを置くデバイス。
 
         Returns:
-            (batch, 2, 機体, memory_size) のゼロ。記憶を持たないときは None。
+            (batch, 2, 機体, memory_size) のゼロ(前の行動を持つときは (batch, 3, …))。記憶を
+            持たないときは None。
         """
         if self.memory_cell is None:
             return None
-        return torch.zeros(batch, 2, spec.NUM_FIGHTERS, self.config.memory_size, device=device)
+        rows = 3 if self.remembers_action else 2
+        return torch.zeros(batch, rows, spec.NUM_FIGHTERS, self.config.memory_size, device=device)
+
+    def action_features(self, action: dict[str, torch.Tensor]) -> torch.Tensor:
+        """行動を、LSTM に入れる特徴量にする。
+
+        射撃目標の番号は入れない。航跡の枠の並びは時刻ごとに変わり、番号の意味が保てないため。
+
+        Args:
+            action: ``sample`` が返した形の行動(``yaw``、``motion``、``target``)。
+
+        Returns:
+            (…, 機体, action_features)。
+        """
+        yaw = F.one_hot(action["yaw"].long(), self.config.yaw_bins).float()
+        accel = action["motion"][..., 1:2].float()
+        fired = (action["target"] != 0).float().unsqueeze(-1)
+        return torch.cat([yaw, accel, fired], dim=-1)
+
+    def with_action(self, state: torch.Tensor, action: dict[str, torch.Tensor]) -> torch.Tensor:
+        """次の時刻に渡す記憶に、選んだ行動を書き込む。
+
+        Args:
+            state: ``forward`` が返した記憶 (B, 3, 機体, memory_size)。
+            action: その出力から ``sample`` で選んだ行動。
+
+        Returns:
+            3行目の先頭に行動の特徴量を入れた記憶。前の行動を持たないネットワークでは state のまま。
+        """
+        if not self.remembers_action:
+            return state
+        state = state.clone()
+        features = self.action_features(action).to(state.dtype)
+        state[:, 2] = 0.0
+        state[:, 2, :, : features.shape[-1]] = features
+        return state
 
     def _remember(
-        self, query: torch.Tensor, state: torch.Tensor | None, sequence_length: int | None
+        self,
+        query: torch.Tensor,
+        state: torch.Tensor | None,
+        sequence_length: int | None,
+        actions: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """query を LSTM に通して記憶を更新し、記憶の出力を足した query を返す。
 
         Args:
             query: (N, 機体, d_model)。系列のときは N = 系列の数 × sequence_length で、各系列の
                 時刻が連続して並ぶ。
-            state: (系列の数, 2, 機体, memory_size)。None ならゼロ。
+            state: (系列の数, 2, 機体, memory_size)。None ならゼロ。前の行動を持つときは3行目が
+                系列の最初の時刻の前の行動。
             sequence_length: 系列の長さ。None なら1時刻だけ進める。
+            actions: 系列の各時刻で選んだ行動(query と同じ並び)。前の行動を持つネットワークで
+                系列を流すとき、2時刻目からの前の行動に使う。
 
         Returns:
             記憶を足した query と、最後の時刻の後の記憶。
@@ -329,13 +390,32 @@ class PolicyNetwork(nn.Module):
         h = state[:, 0].reshape(count * fighters, -1).to(query.dtype)
         c = state[:, 1].reshape(count * fighters, -1).to(query.dtype)
         sequence = query.view(count, steps, fighters, d)
+        inputs = sequence
+        last_action = None
+        if self.remembers_action:
+            width = self.config.action_features
+            previous = state[:, 2, :, :width].to(query.dtype).unsqueeze(1)
+            if steps > 1:
+                if actions is None:
+                    raise ValueError("前の行動を持つネットワークで系列を流すには actions が要る")
+                taken = self.action_features(actions).to(query.dtype)
+                taken = taken.view(count, steps, fighters, width)
+                previous = torch.cat([previous, taken[:, :-1]], dim=1)
+                last_action = taken[:, -1]
+            inputs = torch.cat([sequence, previous], dim=-1)
         outputs = []
         for t in range(steps):
-            h, c = self.memory_cell(sequence[:, t].reshape(count * fighters, d), (h, c))
+            h, c = self.memory_cell(inputs[:, t].reshape(count * fighters, -1), (h, c))
             outputs.append(h.view(count, fighters, -1))
         hidden = torch.stack(outputs, dim=1).reshape(count * steps, fighters, -1)
-        new_state = torch.stack([h.view(count, fighters, -1), c.view(count, fighters, -1)], dim=1)
-        return query + self.memory_out(hidden), new_state
+        rows = [h.view(count, fighters, -1), c.view(count, fighters, -1)]
+        if self.remembers_action:
+            # 1時刻だけ進めたときは、行動を選んだ後に with_action で書き込む
+            row = torch.zeros_like(rows[0])
+            if last_action is not None:
+                row[..., : last_action.shape[-1]] = last_action
+            rows.append(row)
+        return query + self.memory_out(hidden), torch.stack(rows, dim=1)
 
     def forward(
         self,
@@ -344,6 +424,7 @@ class PolicyNetwork(nn.Module):
         detach_value_input: bool = False,
         state: torch.Tensor | None = None,
         sequence_length: int | None = None,
+        actions: dict[str, torch.Tensor] | None = None,
     ) -> PolicyOutput:
         """観測から行動の分布のパラメータと価値を出す。
 
@@ -357,6 +438,8 @@ class PolicyNetwork(nn.Module):
                 記憶を持たないネットワークでは無視する。
             sequence_length: 観測を系列として扱うときの長さ。観測は系列ごとに時刻順に並べ、
                 B = 系列の数 × sequence_length にする。None なら各観測を1時刻として扱う。
+            actions: 観測と同じ並びの、各時刻で選んだ行動。前の行動を持つネットワークで系列を
+                流すときに要る(``_remember``)。
 
         Returns:
             行動の分布のパラメータと価値。
@@ -376,7 +459,7 @@ class PolicyNetwork(nn.Module):
         query = self.query_proj(memory[:, self.own_slice])
         new_state = None
         if self.memory_cell is not None:
-            query, new_state = self._remember(query, state, sequence_length)
+            query, new_state = self._remember(query, state, sequence_length, actions)
         for layer in self.decoder:
             query = layer(query, query_pad, memory, ~valid)
         query = self.decoder_norm(query)

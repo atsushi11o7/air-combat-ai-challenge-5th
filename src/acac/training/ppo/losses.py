@@ -100,7 +100,13 @@ def ppo_loss(
     Returns:
         損失と指標。
     """
-    out = model(batch.obs, batch.privileged, state=state, sequence_length=sequence_length)
+    out = model(
+        batch.obs,
+        batch.privileged,
+        state=state,
+        sequence_length=sequence_length,
+        actions=batch.actions,
+    )
     if mask is not None:
         # 損失に入れるステップだけを残す(burn-in は記憶を作り直すためだけに流した)
         keep = mask.nonzero(as_tuple=True)[0]

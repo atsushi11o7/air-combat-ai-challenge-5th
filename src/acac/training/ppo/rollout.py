@@ -211,12 +211,14 @@ class Learner:
         else:
             obs = collate(observations, self.device)
             out = self.model(obs, stack_tree(privileged, self.device), state=state)
+        action = sample(out)
         states_in = None
         if out.state is not None:
-            for (slot, episode), memory in zip(keys, out.state, strict=True):
+            # 前の行動を持つネットワークでは、選んだ行動も次の時刻に持ち越す
+            new_state = self.model.with_action(out.state, action)
+            for (slot, episode), memory in zip(keys, new_state, strict=True):
                 self.memories[slot] = (episode, memory)
             states_in = state.cpu().numpy()
-        action = sample(out)
         logp = log_prob(out, action, obs["fighter_valid"]).cpu().numpy()
         value = out.value.cpu().numpy()
         action = {k: v.cpu().numpy() for k, v in action.items()}

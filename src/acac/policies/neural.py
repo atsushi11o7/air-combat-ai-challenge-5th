@@ -86,10 +86,12 @@ class NeuralPolicy:
                 memories.append(stored[1] if stored is not None and stored[0] == episode else zero)
             state = torch.stack(memories)
         out = self.model(collate(observations, self.device), state=state)
-        if out.state is not None:
-            for (slot, episode), memory in zip(keys, out.state, strict=True):
-                self.memories[slot] = (episode, memory)
         action = sample(out, self.deterministic)
+        if out.state is not None:
+            # 前の行動を持つネットワークでは、選んだ行動も次の時刻に持ち越す
+            new_state = self.model.with_action(out.state, action)
+            for (slot, episode), memory in zip(keys, new_state, strict=True):
+                self.memories[slot] = (episode, memory)
         motion = action["motion"].float().cpu().numpy()
         target = action["target"].cpu().numpy()
         return [{"motion": motion[i], "target": target[i]} for i in range(len(observations))]

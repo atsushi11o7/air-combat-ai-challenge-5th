@@ -77,7 +77,10 @@ def _git_commit() -> str:
 
 
 def load_initial_model(
-    path: Path, device: torch.device, memory_size: int | None = None
+    path: Path,
+    device: torch.device,
+    memory_size: int | None = None,
+    memory_action: bool | None = None,
 ) -> tuple[PolicyNetwork, dict]:
     """BC か PPO のチェックポイントから、Critic を持つネットワークを作る。
 
@@ -91,6 +94,9 @@ def load_initial_model(
         memory_size: 記憶(LSTM)の次元。None ならチェックポイントの設定のまま。記憶を持たない
             チェックポイントに記憶を足すときは、記憶の部分は初期値のまま(出力に足す線形層が0なので、
             読み込んだ直後の出力は元のネットワークと一致する)。
+        memory_action: 前の行動を記憶(LSTM)の入力につなげるか。None ならチェックポイントの設定のまま。
+            LSTM の入力の次元が変わるので、記憶を持つチェックポイントでは変えられない(記憶を
+            持たないチェックポイントに、前の行動つきの記憶を足すことはできる)。
 
     Returns:
         ネットワークと、読み込んだ Actor の重み(L2 の罰の基準。Critic のパラメータは含まない)。
@@ -103,7 +109,22 @@ def load_initial_model(
     overrides = {"privileged_dims": PRIVILEGED_DIMS}
     if memory_size is not None:
         overrides["memory_size"] = memory_size
+    if memory_action is not None:
+        overrides["memory_action"] = memory_action
     config = ModelConfig(**{**checkpoint["model_config"], **overrides})
+    if config.memory_size == 0:
+        # 前の行動は記憶の入力なので、記憶を持たないネットワークには足さない
+        config.memory_action = False
+    saved = checkpoint["model_config"]
+    if (
+        saved.get("memory_size", 0) > 0
+        and config.memory_size > 0
+        and config.memory_action != saved.get("memory_action", False)
+    ):
+        raise ValueError(
+            "記憶を持つチェックポイントの、前の行動の有無(memory.action)は変えられない"
+            f"(LSTM の入力の次元が変わるため): {path}"
+        )
     model = PolicyNetwork(config)
     missing, unexpected = model.load_state_dict(checkpoint["state_dict"], strict=False)
     critic = {
@@ -317,6 +338,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     init = Path(config["init"])
     memory_config = config.get("memory") or {}
     memory_size = memory_config.get("size")
+    memory_action = memory_config.get("action")
     range_mask = config.get("range_mask")
     state = None
     if resume:
@@ -324,8 +346,9 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
         # 構造は再開先のスナップショットに合わせる。設定の memory.size や range_mask を書き忘れても、
         # 書き換えても、途中までの学習と同じネットワークで続ける
         memory_size = state["model_config"].get("memory_size", 0)
+        memory_action = state["model_config"].get("memory_action", False)
         range_mask = state["model_config"].get("range_mask")
-    model, reference = load_initial_model(init, device, memory_size)
+    model, reference = load_initial_model(init, device, memory_size, memory_action)
     # 記憶を持つネットワークは、軌跡を系列に区切って学習する
     sequence = (
         (memory_config["sequence_length"], memory_config["burn_in"])

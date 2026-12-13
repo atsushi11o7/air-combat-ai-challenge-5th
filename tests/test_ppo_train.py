@@ -176,9 +176,11 @@ def test_anchor_checkpoint_is_separate_from_init(tmp_path, monkeypatch, separate
     initial = {}
     real_load_initial_model = train.load_initial_model
 
-    def recording_load_initial_model(path, device, memory_size=None):
+    def recording_load_initial_model(path, device, *args, **kwargs):
         initial["path"] = path
-        initial["model"], initial["reference"] = real_load_initial_model(path, device, memory_size)
+        initial["model"], initial["reference"] = real_load_initial_model(
+            path, device, *args, **kwargs
+        )
         return initial["model"], initial["reference"]
 
     leagues = []
@@ -328,13 +330,13 @@ def test_training_loop_with_memory_trains_on_sequences_and_evaluates(tmp_path):
     out_dir = tmp_path / "run"
     c = _config(tmp_path / "bc.pt", 2)
     c["eval"].update(every=2, promote_vs_best=0.0, promote_vs_anchor=0.0)
-    c["memory"] = {"size": 8, "sequence_length": 4, "burn_in": 2}
+    c["memory"] = {"size": 32, "action": True, "sequence_length": 4, "burn_in": 2}
     # 記憶を持つネットワークは CUDA Graphs を使わずに推論する(指定しても無視される)
     c["cuda_graphs"] = True
     run(c, out_dir, log=lambda _: None)
     # 再開では、設定に記憶の次元がなくても(既定の null に戻っても)スナップショットの構造で続ける
     c = dict(c, updates=3, resume=str(out_dir))
-    c["memory"] = {"size": None, "sequence_length": 4, "burn_in": 2}
+    c["memory"] = {"size": None, "action": None, "sequence_length": 4, "burn_in": 2}
     run(c, tmp_path / "unused", log=lambda _: None)
 
     lines = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text().splitlines()]
@@ -343,10 +345,13 @@ def test_training_loop_with_memory_trains_on_sequences_and_evaluates(tmp_path):
     # 評価では、記憶を持つ今のモデルを NeuralPolicy として戦わせる
     assert set(lines[1]["eval"]) == {"anchor"} and lines[1]["promoted"]
     state = torch.load(out_dir / "last.pt", weights_only=False)
-    assert state["model_config"]["memory_size"] == 8
+    assert state["model_config"]["memory_size"] == 32
+    assert state["model_config"]["memory_action"] is True
     assert "memory_cell.weight_ih" in state["state_dict"]
     # BC の重みは記憶を持たないので、記憶の出力は0から始まり、PPO の更新で動く
     assert state["state_dict"]["memory_out.weight"].abs().sum() > 0
+    # 前の行動(23)を query(32)につなげて LSTM に入れる
+    assert state["state_dict"]["memory_cell.weight_ih"].shape[1] == 32 + 23
     best = NeuralPolicy.load(out_dir / "best.pt", "cpu")
     assert best.model.memory_cell is not None
     del bc
