@@ -49,6 +49,10 @@ league:
   pool: 0.3
   anchor: 0.2
   pool_size: 20
+  # BenchMark(ワーカーの中で動くルールベースの相手)の割合と種類。BenchMark との試合の学習の記録は
+  # 学習中のモデルの陣営の分だけなので、試合の割合より記録の割合は小さくなる
+  benchmark: 0.0
+  benchmark_players: [benchmark_fixed]
 # 機体ごとの記憶(LSTM、models/network.py の ModelConfig.memory_size)。記憶を持たないチェックポイント
 # から始めるときは記憶を足す。null なら初期値のチェックポイントの設定のまま、0 なら記憶なし(記憶を持つ
 # チェックポイントは 0 では読めない)。再開(resume)では last.pt の構造のまま続け、この値は使わない。

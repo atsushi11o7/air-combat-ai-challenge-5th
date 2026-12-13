@@ -11,7 +11,7 @@ from acac.policies.neural import NeuralPolicy
 from acac.training.ppo import train
 from acac.training.ppo.buffer import Trajectory
 from acac.training.ppo.league import League, LeagueConfig, _counts
-from acac.training.ppo.rollout import SELF_PLAY, Collected
+from acac.training.ppo.rollout import SELF_PLAY, Collected, make_cards
 from acac.training.ppo.train import load_initial_model, run, shaping_weight
 
 SMALL = dict(d_model=32, num_heads=2, ffn_dim=64, encoder_layers=1, decoder_layers=1)
@@ -37,6 +37,39 @@ def test_opponents_follow_ratios():
     kinds = Counter(o if o in (SELF_PLAY, "anchor") else "pool" for o in opponents)
     assert kinds == {SELF_PLAY: 32, "pool": 19, "anchor": 13}
     assert set(o for o in opponents if o.startswith("loaded:")) <= {"loaded:a.pt", "loaded:b.pt"}
+
+
+def test_opponents_include_benchmarks_run_in_workers():
+    config = LeagueConfig(
+        self_play=0.6,
+        pool=0.0,
+        anchor=0.0,
+        benchmark=0.4,
+        benchmark_players=["benchmark_fixed", "benchmark_random"],
+    )
+    league = League(config, "anchor", lambda path: f"loaded:{path}")
+    opponents = league.opponents(64, np.random.default_rng(0))
+    benchmarks = [o for o in opponents if o != SELF_PLAY]
+    assert len(benchmarks) == 26 and opponents.count(SELF_PLAY) == 38
+    # ワーカーの中で動くので学習側の推論を持たず、label は player 名
+    assert all(o.policy is None and o.label == o.player for o in benchmarks)
+    assert {o.player for o in benchmarks} == {"benchmark_fixed", "benchmark_random"}
+    # BenchMark との試合では、学習の記録は学習中のモデルの陣営の分だけ
+    cards = make_cards(opponents, seed=0)
+    for card, opponent in zip(cards, opponents, strict=True):
+        assert len(card["learner_teams"]) == (2 if opponent == SELF_PLAY else 1)
+
+
+def test_league_config_rejects_invalid_benchmark_players():
+    with pytest.raises(ValueError, match="benchmark_players が空"):
+        LeagueConfig(benchmark=0.3, benchmark_players=[])
+    with pytest.raises(ValueError, match="benchmark_fixd"):
+        LeagueConfig(benchmark=0.3, benchmark_players=["benchmark_fixd"])
+    # 学習中のモデルの player は BenchMark の代わりにならない
+    with pytest.raises(ValueError, match="token"):
+        LeagueConfig(benchmark=0.3, benchmark_players=["token"])
+    # BenchMark を使わないなら一覧が空でもよい
+    LeagueConfig(benchmark=0.0, benchmark_players=[])
 
 
 def test_empty_pool_falls_back_to_self_play():
@@ -88,7 +121,14 @@ def test_collect_metrics_counts_decided_matches_and_matches_with_kills():
             result("Red", {"Blue": 4, "Red": 4}, "PENALTY"),
         ],
     )
+    collected.results[0]["opponent"] = "benchmark_fixed"
+    collected.results[2]["opponent"] = "benchmark_fixed"
+    collected.results[3]["opponent"] = "benchmark_fixed"
     metrics = train._collect_metrics(collected)
+    # BenchMark との成績(学習中のモデルは Blue): 引き分け、勝ち、負け
+    assert metrics["matches_benchmark_fixed"] == 3
+    assert metrics["record_benchmark_fixed"] == [1, 1, 1]
+    assert "(1勝1分1敗)" in train._record(metrics["record_benchmark_fixed"])
     assert metrics["decided_rate"] == 0.5
     assert metrics["kill_match_rate"] == 0.5
     assert metrics["end_elimination_rate"] == 0.25
@@ -331,6 +371,15 @@ def test_training_loop_with_memory_trains_on_sequences_and_evaluates(tmp_path):
     c = _config(tmp_path / "bc.pt", 2)
     c["eval"].update(every=2, promote_vs_best=0.0, promote_vs_anchor=0.0)
     c["memory"] = {"size": 32, "action": True, "sequence_length": 4, "burn_in": 2}
+    # BenchMark(ワーカーの中で動く相手)との試合も、記憶を持つモデルで集める
+    c["league"] = {
+        "self_play": 0.5,
+        "pool": 0.0,
+        "anchor": 0.0,
+        "pool_size": 20,
+        "benchmark": 0.5,
+        "benchmark_players": ["benchmark_random"],
+    }
     # 記憶を持つネットワークは CUDA Graphs を使わずに推論する(指定しても無視される)
     c["cuda_graphs"] = True
     run(c, out_dir, log=lambda _: None)
@@ -341,6 +390,8 @@ def test_training_loop_with_memory_trains_on_sequences_and_evaluates(tmp_path):
 
     lines = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text().splitlines()]
     assert [r["phase"] for r in lines] == ["warmup", "ppo", "ppo"]
+    assert all(r["matches_benchmark_random"] == 1 for r in lines)
+    assert all(sum(r["record_benchmark_random"]) == 1 for r in lines)
     assert all(np.isfinite(r["approx_kl"]) for r in lines[1:])
     # 評価では、記憶を持つ今のモデルを NeuralPolicy として戦わせる
     assert set(lines[1]["eval"]) == {"anchor"} and lines[1]["promoted"]

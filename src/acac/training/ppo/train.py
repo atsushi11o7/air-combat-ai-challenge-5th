@@ -163,9 +163,10 @@ def _frozen(model: PolicyNetwork, label: str, device) -> Entrant:
 
 
 def _opponent_kind(label: str) -> str:
-    if label == SELF_PLAY:
-        return SELF_PLAY
-    return ANCHOR if label == ANCHOR else POOL
+    if label in (SELF_PLAY, ANCHOR):
+        return label
+    # BenchMark の相手の label は player 名(league.py)
+    return label if label.startswith("benchmark") else POOL
 
 
 def _rss_gb() -> float:
@@ -179,16 +180,22 @@ def _rss_gb() -> float:
     return float("nan")
 
 
-def _collect_metrics(collected) -> dict[str, float]:
+def _collect_metrics(collected) -> dict[str, Any]:
     """試合の結果を、相手の種類ごとの得点と、撃墜・被撃墜の数にまとめる。"""
-    metrics: dict[str, float] = {}
+    metrics: dict[str, Any] = {}
     by_kind = defaultdict(list)
     for result in collected.results:
-        by_kind[_opponent_kind(result["opponent"])].append(result["scores"][result["side"]])
-    for kind, scores in by_kind.items():
-        metrics[f"matches_{kind}"] = len(scores)
+        by_kind[_opponent_kind(result["opponent"])].append(result)
+    for kind, results in by_kind.items():
+        metrics[f"matches_{kind}"] = len(results)
         if kind != SELF_PLAY:
-            metrics[f"score_{kind}"] = float(np.mean(scores))
+            metrics[f"score_{kind}"] = float(np.mean([r["scores"][r["side"]] for r in results]))
+            # 学習中の BenchMark などとの成績を、評価を待たずに追えるよう勝敗も残す
+            metrics[f"record_{kind}"] = [
+                sum(r["winner"] == r["side"] for r in results),
+                sum(r["winner"] not in TEAMS for r in results),
+                sum(r["winner"] in TEAMS and r["winner"] != r["side"] for r in results),
+            ]
     trajectories = collected.trajectories
     metrics["kills_per_match"] = float(np.mean([t.kills for t in trajectories]))
     metrics["losses_per_match"] = float(np.mean([t.losses for t in trajectories]))
@@ -561,9 +568,15 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     return result
 
 
+def _record(record: list[int] | None) -> str:
+    return "" if record is None else f"({record[0]}勝{record[1]}分{record[2]}敗)"
+
+
 def _format(r: dict[str, Any]) -> str:
     scores = " ".join(
-        f"{k[len('score_') :]} {v:.3f}" for k, v in r.items() if k.startswith("score_")
+        f"{k[len('score_') :]} {v:.3f}" + _record(r.get(f"record_{k[len('score_') :]}"))
+        for k, v in r.items()
+        if k.startswith("score_")
     )
     text = (
         f"[{r['update']}] {r['phase']} {r['samples']} 件 {scores} "

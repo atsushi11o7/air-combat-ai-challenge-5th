@@ -1,11 +1,13 @@
-"""PPO の対戦相手を選ぶ。自己対戦、過去のチェックポイント(プール)、固定の anchor(BC のモデル)。"""
+"""PPO の対戦相手を選ぶ。自己対戦、過去のチェックポイント(プール)、固定の anchor、BenchMark。"""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from ...evaluation.arena import Entrant
+from ..env.players import PLAYERS
 from .rollout import SELF_PLAY
 
 
@@ -18,12 +20,28 @@ class LeagueConfig:
         pool: 過去のチェックポイントの割合。プールが空の間は自己対戦にする。
         anchor: anchor(BC のモデル)の割合。
         pool_size: 相手として選ぶ、新しいほうからのチェックポイントの数。
+        benchmark: BenchMark(ワーカーの中で動くルールベースの相手)の割合。BenchMark との試合では、
+            学習の記録は学習中のモデルの陣営の分だけ(自己対戦の半分)になる。
+        benchmark_players: BenchMark の player 名(``players.PLAYERS`` のキー)。試合ごとに一様に選ぶ。
     """
 
     self_play: float = 0.5
     pool: float = 0.3
     anchor: float = 0.2
     pool_size: int = 20
+    benchmark: float = 0.0
+    benchmark_players: list[str] = field(default_factory=lambda: ["benchmark_fixed"])
+
+    def __post_init__(self):
+        # 収集を始めてから分かりにくいエラーで止まらないよう、起動時に確かめる
+        if self.benchmark > 0 and not self.benchmark_players:
+            raise ValueError("league.benchmark が0より大きいのに league.benchmark_players が空")
+        unknown = [p for p in self.benchmark_players if p not in PLAYERS or p == "token"]
+        if unknown:
+            raise ValueError(
+                f"league.benchmark_players に登録されていない player がある: {unknown}"
+                f"(使えるもの: {sorted(p for p in PLAYERS if p != 'token')})"
+            )
 
 
 def _counts(total: int, ratios: list[float]) -> list[int]:
@@ -70,8 +88,8 @@ class League:
     def opponents(self, num_matches: int, rng: np.random.Generator) -> list[Any]:
         """1回の更新の試合ごとの相手を決める。
 
-        自己対戦・プール・anchor の数は割合どおりに分け、並びはシャッフルする。プールの相手は
-        候補から一様に選ぶ。
+        自己対戦・プール・anchor・BenchMark の数は割合どおりに分け、並びはシャッフルする。プールの
+        相手と BenchMark の種類は、候補から一様に選ぶ。
 
         Args:
             num_matches: 試合数。
@@ -81,8 +99,8 @@ class League:
             試合ごとの相手(``"self"`` か Entrant)。
         """
         config = self.config
-        n_self, n_pool, n_anchor = _counts(
-            num_matches, [config.self_play, config.pool, config.anchor]
+        n_self, n_pool, n_anchor, n_benchmark = _counts(
+            num_matches, [config.self_play, config.pool, config.anchor, config.benchmark]
         )
         candidates = self.candidates()
         if not candidates:
@@ -92,6 +110,11 @@ class League:
         self._loaded = {p: self._loaded.get(p) or self.load(p) for p in sorted(set(picked))}
         opponents = [SELF_PLAY] * n_self + [self._loaded[p] for p in picked]
         opponents += [self.anchor] * n_anchor
+        # BenchMark はワーカーの中で動くので、学習側の推論(policy)を持たない
+        players = config.benchmark_players
+        opponents += [
+            Entrant(players[i], players[i]) for i in rng.integers(len(players), size=n_benchmark)
+        ]
         order = rng.permutation(len(opponents))
         return [opponents[i] for i in order]
 
