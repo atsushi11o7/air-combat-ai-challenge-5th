@@ -24,6 +24,8 @@ class Trajectory:
         complete: 試合が最後まで終わったか。ワーカーが落ちた試合などは False のまま。
         kills: 試合を通して撃墜した敵の戦闘機の数(ログ用)。
         losses: 試合を通して撃墜された自陣営の戦闘機の数(ログ用)。
+        guard_kills: ``kills`` のうち、自陣営の護衛対象機の近くでの撃墜の数(ログ用)。
+        event_reward: 試合を通した撃墜・被撃墜への途中の報酬の合計(ログ用)。
         shaping: 試合を通した途中の報酬の合計(重みを掛ける前。ログ用)。
         shaping_terms: ``shaping`` の報酬のモデルごとの内訳(ログ用)。
         penalty_loss: 失格への追加の報酬(ログ用)。これがあると両陣営の報酬の和が0でなくなるので、
@@ -41,6 +43,8 @@ class Trajectory:
     complete: bool = False
     kills: int = 0
     losses: int = 0
+    guard_kills: int = 0
+    event_reward: float = 0.0
     shaping: float = 0.0
     shaping_terms: dict[str, float] = field(default_factory=dict)
     penalty_loss: float = 0.0

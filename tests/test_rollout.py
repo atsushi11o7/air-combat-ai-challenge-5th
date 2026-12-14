@@ -10,7 +10,7 @@ from acac.training.env.vec_env import VecEnv
 from acac.training.env.worker import StepOutput
 from acac.training.ppo.buffer import build_batch
 from acac.training.ppo.gae import gae
-from acac.training.ppo.rollout import Learner, MatchRecorder, collect, make_cards
+from acac.training.ppo.rollout import EventRewards, Learner, MatchRecorder, collect, make_cards
 
 SMALL = dict(d_model=32, num_heads=2, ffn_dim=64, encoder_layers=1, decoder_layers=1)
 
@@ -118,6 +118,29 @@ def test_penalty_loss_reward_defaults_to_zero():
     _record(recorder, "Red")
     recorder.receive(_final({"Red": -0.2}, "PENALTY", "Blue"))
     assert recorder.trajectories["Red"].rewards == pytest.approx([-0.2])
+
+
+def test_event_rewards_are_added_to_the_step_before_the_events():
+    recorder = MatchRecorder(
+        ["Red"], event_rewards=EventRewards(kill=0.05, loss=-0.05, guard_kill=0.05)
+    )
+    _record(recorder, "Red", 2)
+    events = {"Red": {"kills": 2, "losses": 1, "guard_kills": 1, "shaping": 0.0}}
+    recorder.receive(_output({"Red": 0.0}, events))
+    _record(recorder, "Red")
+    recorder.receive(_final({"Red": 0.1}, "ELIMINATION", "Red"))
+    trajectory = recorder.trajectories["Red"]
+    # 撃墜 2 × 0.05 + 護衛 1 × 0.05 − 被撃墜 1 × 0.05
+    assert trajectory.rewards == pytest.approx([0.0, 0.1, 0.1])
+    assert trajectory.guard_kills == 1
+    assert trajectory.event_reward == pytest.approx(0.1)
+
+
+def test_event_rewards_default_to_zero():
+    recorder = MatchRecorder(["Red"])
+    _record(recorder, "Red")
+    recorder.receive(_output({"Red": 0.0}, {"Red": {"kills": 2, "losses": 1, "shaping": 0.0}}))
+    assert recorder.trajectories["Red"].rewards == pytest.approx([0.0])
 
 
 def test_reward_before_first_action_is_rejected():

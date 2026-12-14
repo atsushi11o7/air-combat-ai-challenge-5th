@@ -32,7 +32,7 @@ from .buffer import Batch, build_batch
 from .collector import BackgroundCollector
 from .league import League, LeagueConfig
 from .losses import LossConfig
-from .rollout import SELF_PLAY
+from .rollout import SELF_PLAY, EventRewards
 from .update import UpdateConfig, ppo_update, value_warmup
 
 ANCHOR = "anchor"
@@ -199,6 +199,8 @@ def _collect_metrics(collected) -> dict[str, Any]:
     trajectories = collected.trajectories
     metrics["kills_per_match"] = float(np.mean([t.kills for t in trajectories]))
     metrics["losses_per_match"] = float(np.mean([t.losses for t in trajectories]))
+    metrics["guard_kills_per_match"] = float(np.mean([t.guard_kills for t in trajectories]))
+    metrics["event_reward_per_match"] = float(np.mean([t.event_reward for t in trajectories]))
     # 重みを掛ける前の途中の報酬(重みが0の更新では計算しないので0)。外れ値を追えるよう、
     # 軌跡ごとの最小・最大、報酬のモデルごとの平均、大きさの上位の軌跡の内訳も残す
     shaping = np.array([t.shaping for t in trajectories])
@@ -369,6 +371,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
         model.config.range_mask = bool(range_mask)
     if fire_rnorm_max is not None:
         model.config.fire_rnorm_max = float(fire_rnorm_max)
+    event_rewards = EventRewards(**(config.get("event_rewards") or {}))
     loss_config = LossConfig(**config["loss"])
     update_config = UpdateConfig(**config["update"])
     critic_update_config = UpdateConfig(**{**config["update"], **config["warmup"]["update"]})
@@ -429,6 +432,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 shaping_weight=weight,
                 penalty_loss_reward=config.get("penalty_loss_reward", 0.0),
                 sequence=sequence,
+                event_rewards=event_rewards,
                 log=_quiet,
             )
             return weight
@@ -584,7 +588,8 @@ def _format(r: dict[str, Any]) -> str:
     )
     text = (
         f"[{r['update']}] {r['phase']} {r['samples']} 件 {scores} "
-        f"撃墜 {r['kills_per_match']:.2f} 被撃墜 {r['losses_per_match']:.2f} "
+        f"撃墜 {r['kills_per_match']:.2f}(護衛 {r.get('guard_kills_per_match', 0.0):.2f}) "
+        f"被撃墜 {r['losses_per_match']:.2f} 撃墜の報酬 {r.get('event_reward_per_match', 0.0):.3f} "
         f"決着 {r['decided_rate']:.0%} 撃墜あり {r['kill_match_rate']:.0%} "
         f"失格 {r.get('end_penalty_rate', 0.0):.0%}(罰 {r.get('penalty_loss_per_match', 0.0):.3f}) "
         f"途中の報酬 {r['shaping_per_match']:.2f}×{r['shaping_weight']:g} "

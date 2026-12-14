@@ -44,6 +44,12 @@ shaping:
 # 場外ペナルティの累積で失格した陣営に、試合の得点(勝敗の差 ±0.5)に加えて与える報酬(負の値で罰)。
 # 失格は撃破による負けと同じ得点だが、場外に出ない相手(BenchMark)との差が大きいので重くできる
 penalty_loss_reward: 0.0
+# 撃墜・被撃墜への途中の報酬(training/ppo/rollout.py の EventRewards)。試合の得点(勝敗で ±0.1 以上)
+# より十分小さくする。guard_kill は、撃墜した敵が自陣営の護衛対象機から60km 以内にいた場合に足す分
+event_rewards:
+  kill: 0.0
+  loss: 0.0
+  guard_kill: 0.0
 league:
   self_play: 0.5
   pool: 0.3

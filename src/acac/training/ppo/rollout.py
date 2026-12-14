@@ -24,6 +24,32 @@ SELF_PLAY = "self"
 LEARNER_PLAYER = "token"
 
 
+@dataclass
+class EventRewards:
+    """撃墜・被撃墜に与える途中の報酬。試合の得点(勝敗)の差より十分小さくする。
+
+    撃墜の判定はシミュレータの内部の情報(学習時の Agent の外側)を使う。
+
+    Attributes:
+        kill: 敵の戦闘機を1機撃墜するごと。
+        loss: 自陣営の戦闘機が1機撃墜されるごと(負の値で罰)。
+        guard_kill: 撃墜した敵が、自陣営の護衛対象機の近く(worker.GUARD_RADIUS 以内)にいた場合に
+            ``kill`` に足す分。
+    """
+
+    kill: float = 0.0
+    loss: float = 0.0
+    guard_kill: float = 0.0
+
+    def of(self, events: dict[str, Any]) -> float:
+        """ワーカーの出来事(``StepOutput.events`` の1陣営分)に対する報酬。"""
+        return (
+            self.kill * events["kills"]
+            + self.loss * events["losses"]
+            + self.guard_kill * events.get("guard_kills", 0)
+        )
+
+
 def disqualified(result: dict[str, Any], team: str) -> bool:
     """場外ペナルティの累積で失格したか。双方失格(引き分け)なら両陣営とも失格とみなす。
 
@@ -51,6 +77,7 @@ class MatchRecorder:
             (負の値で罰)。双方失格の引き分けでは両陣営に与える。
         sequence: 記憶を持つネットワークの学習の系列の (長さ, burn-in)。系列の頭(burn-in を含む)に
             なるステップの記憶だけを残す(全ステップの記憶を残すとメモリが足りない)。None なら残さない。
+        event_rewards: 撃墜・被撃墜への途中の報酬。None なら与えない。
 
     Attributes:
         trajectories: 陣営ごとの記録。
@@ -62,8 +89,10 @@ class MatchRecorder:
         shaping_weight: float = 0.0,
         penalty_loss_reward: float = 0.0,
         sequence: tuple[int, int] | None = None,
+        event_rewards: EventRewards | None = None,
     ):
         self.teams = list(teams)
+        self.event_rewards = event_rewards or EventRewards()
         self.shaping_weight = shaping_weight
         self.penalty_loss_reward = penalty_loss_reward
         self.sequence = sequence
@@ -85,10 +114,13 @@ class MatchRecorder:
             trajectory = self.trajectories[team]
             trajectory.kills += events["kills"]
             trajectory.losses += events["losses"]
+            trajectory.guard_kills += events.get("guard_kills", 0)
             trajectory.shaping += events["shaping"]
             for model, value in events.get("shaping_terms", {}).items():
                 trajectory.shaping_terms[model] = trajectory.shaping_terms.get(model, 0.0) + value
-            reward = output.rewards[team] + self.shaping_weight * events["shaping"]
+            event_reward = self.event_rewards.of(events)
+            trajectory.event_reward += event_reward
+            reward = output.rewards[team] + self.shaping_weight * events["shaping"] + event_reward
             if output.done and output.result is not None and disqualified(output.result, team):
                 reward += self.penalty_loss_reward
                 trajectory.penalty_loss += self.penalty_loss_reward
@@ -282,6 +314,7 @@ def collect(
     shaping_weight: float = 0.0,
     penalty_loss_reward: float = 0.0,
     sequence: tuple[int, int] | None = None,
+    event_rewards: EventRewards | None = None,
     max_wait: float = 0.005,
     log=print,
 ) -> Collected:
@@ -297,6 +330,7 @@ def collect(
         shaping_weight: 途中の報酬の重み。0のときはワーカーで途中の報酬を計算しない。
         penalty_loss_reward: 失格した陣営への追加の報酬(``MatchRecorder`` を参照)。
         sequence: 学習の系列の (長さ, burn-in)(``MatchRecorder`` を参照)。
+        event_rewards: 撃墜・被撃墜への途中の報酬(``MatchRecorder`` を参照)。
         max_wait: 観測をまとめるとき、最初の1件が届いてから待つ秒数の上限。
         log: 途中経過を出す関数。
 
@@ -334,7 +368,7 @@ def collect(
         card = pending.pop()
         running[index] = card
         recorders[index] = MatchRecorder(
-            card["learner_teams"], shaping_weight, penalty_loss_reward, sequence
+            card["learner_teams"], shaping_weight, penalty_loss_reward, sequence, event_rewards
         )
         episodes[index] = episodes.get(index, -1) + 1
         steps[index] = 0
