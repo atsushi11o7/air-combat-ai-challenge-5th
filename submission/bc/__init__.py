@@ -28,5 +28,8 @@ def isUserAgentSingleAsset(args=None):
 def getUserPolicy(args=None):
     from .acac.policies.standalone import NeuralStandalonePolicy
 
-    deterministic = bool((args or {}).get("deterministic", False))
-    return NeuralStandalonePolicy.load(ROOT / "model.pt", deterministic)
+    args = args or {}
+    deterministic = bool(args.get("deterministic", False))
+    # 重みの形を変えない設定は args.json で上書きできる。書かなければ重みのファイルの設定のまま
+    overrides = {k: args[k] for k in ("fire_rnorm_max",) if k in args}
+    return NeuralStandalonePolicy.load(ROOT / "model.pt", deterministic, **overrides)

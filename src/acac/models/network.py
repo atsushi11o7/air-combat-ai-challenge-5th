@@ -39,6 +39,10 @@ class ModelConfig:
             それで序盤に弾を撃ち尽くして引き分けになっていた。
         memory_size: 機体ごとの記憶(LSTM の隠れ状態)の次元。0 なら記憶を持たない。観測は1時点だけで、
             レーダの覆域の外に出た敵や、確率的な探知で一時的に見えなくなった敵を覚えていられないため。
+        fire_rnorm_max: 自機から見た rNorm(航跡の token の ``rnorm_<自機>``)がこの値以上の航跡を
+            撃たない。消した選択肢の確率は「撃たない」にまとめる(logsumexp)。射程の mask のように
+            残りの選択肢へ配り直すと、モデルが選ばない別の航跡を撃ってしまうため。rNorm は相手が
+            背を向けたときの射程(RTail)で 0、こちらを向いたときの射程(RHead)で 1。None なら使わない。
         memory_action: 前の時刻の自機の行動(旋回率の選択肢・加減速・撃ったか)を、query につなげて
             LSTM の入力にする。
             行動は確率的に選ぶので、どれが選ばれたかは観測からも記憶からも分からない。機体の応答の
@@ -56,6 +60,7 @@ class ModelConfig:
     range_mask: bool = False
     memory_size: int = 0
     memory_action: bool = False
+    fire_rnorm_max: float | None = None
 
     @property
     def action_features(self) -> int:
@@ -160,6 +165,34 @@ def collate(observations: list[dict], device: torch.device | str = "cpu") -> dic
         },
         device,
     )
+
+
+_RNORM_FEATURES = [spec.TOKEN_SPECS["track"].index(f"rnorm_{i}") for i in range(spec.NUM_FIGHTERS)]
+
+
+def _fold_far_targets(
+    target: torch.Tensor, legal: torch.Tensor, tracks: torch.Tensor, rnorm_max: float
+) -> torch.Tensor:
+    """rNorm が rnorm_max 以上の射撃目標の確率を、「撃たない」(列0)にまとめる。
+
+    Args:
+        target: (B, 機体, 射撃目標) の logit。選べない選択肢は ILLEGAL_LOGIT 済み。
+        legal: target と同じ形の、選べる選択肢の mask。
+        tracks: (B, 航跡, 特徴量) の航跡の token。
+        rnorm_max: これ以上の rNorm の航跡を撃たない。
+
+    Returns:
+        遠い航跡の logit を ILLEGAL_LOGIT にし、その確率を列0に足した logit。
+    """
+    rnorm = tracks[..., _RNORM_FEATURES].transpose(1, 2)  # (B, 機体, 航跡)
+    far = legal[..., 1:] & (rnorm >= rnorm_max)
+    illegal = torch.full_like(target[..., 1:], ILLEGAL_LOGIT)
+    folded = torch.logsumexp(
+        torch.cat([target[..., :1], torch.where(far, target[..., 1:], illegal)], dim=-1),
+        dim=-1,
+        keepdim=True,
+    )
+    return torch.cat([folded, torch.where(far, illegal, target[..., 1:])], dim=-1)
 
 
 class TokenEmbedding(nn.Module):
@@ -477,6 +510,10 @@ class PolicyNetwork(nn.Module):
             # 列0(撃たない)は target_in_range でも真なので、選べる選択肢は必ず残る
             legal = legal & obs["target_in_range"]
         target = torch.where(legal, target, torch.full_like(target, ILLEGAL_LOGIT))
+        if self.config.fire_rnorm_max is not None:
+            target = _fold_far_targets(
+                target, legal, obs["tokens"]["track"], self.config.fire_rnorm_max
+            )
 
         value = None
         if privileged is not None:

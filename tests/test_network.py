@@ -116,6 +116,39 @@ def test_range_mask_is_applied_only_when_configured():
     assert allowed[torch.arange(4), actions["target"][0]].all()
 
 
+def test_far_targets_are_folded_into_no_fire():
+    torch.manual_seed(0)
+    plain = PolicyNetwork(ModelConfig()).eval()
+    folded = PolicyNetwork(ModelConfig(fire_rnorm_max=0.5)).eval()
+    folded.load_state_dict(plain.state_dict())
+    obs = _observation(tracks=3)
+    rnorm = [spec.TOKEN_SPECS["track"].index(f"rnorm_{i}") for i in range(spec.NUM_FIGHTERS)]
+    obs["tokens"]["track"][:3, rnorm] = 0.2
+    obs["tokens"]["track"][1, rnorm[0]] = 0.5  # 自機0から見て航跡1(射撃目標2)は遠い
+    obs["tokens"]["track"][2, rnorm[2]] = 2.0  # 自機2から見て航跡2(射撃目標3)は遠い
+    batch = collate([obs])
+    far = torch.zeros(4, spec.NUM_TARGETS, dtype=torch.bool)
+    far[0, 2] = far[2, 3] = True
+    p = plain(batch).target[0].softmax(-1)
+    q = folded(batch).target[0].softmax(-1)
+    assert (q[far] == 0).all()
+    near = batch["legal_target"][0] & ~far
+    near[:, 0] = False
+    torch.testing.assert_close(q[near], p[near])
+    torch.testing.assert_close(q[:, 0], p[:, 0] + (p * far).sum(-1))
+    actions = sample(folded(batch))
+    assert not far[torch.arange(4), actions["target"][0]].any()
+
+
+def test_fire_rnorm_max_keeps_logits_when_no_target_is_far():
+    torch.manual_seed(0)
+    plain = PolicyNetwork(ModelConfig()).eval()
+    folded = PolicyNetwork(ModelConfig(fire_rnorm_max=3.5)).eval()
+    folded.load_state_dict(plain.state_dict())
+    batch = collate([_observation(tracks=3)])
+    torch.testing.assert_close(folded(batch).target, plain(batch).target)
+
+
 def test_collate_treats_missing_target_in_range_as_in_range():
     obs = _observation()
     del obs["target_in_range"]
@@ -241,3 +274,16 @@ def test_packed_transfer_matches_cpu():
         assert gpu.device.type == "cuda"
         assert gpu.dtype == cpu.dtype
         assert torch.equal(gpu.cpu(), cpu)
+
+
+def test_standalone_policy_overrides_fire_rnorm_max(tmp_path):
+    from acac.policies.standalone import NeuralStandalonePolicy
+
+    model = PolicyNetwork(ModelConfig())
+    path = tmp_path / "model.pt"
+    torch.save({"model_config": vars(model.config), "state_dict": model.state_dict()}, path)
+    assert NeuralStandalonePolicy.load(path).policy.model.config.fire_rnorm_max is None
+    loaded = NeuralStandalonePolicy.load(path, fire_rnorm_max=0.5)
+    assert loaded.policy.model.config.fire_rnorm_max == 0.5
+    with pytest.raises(ValueError):
+        NeuralStandalonePolicy.load(path, unknown=1)

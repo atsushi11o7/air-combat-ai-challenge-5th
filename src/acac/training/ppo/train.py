@@ -347,6 +347,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     memory_size = memory_config.get("size")
     memory_action = memory_config.get("action")
     range_mask = config.get("range_mask")
+    fire_rnorm_max = config.get("fire_rnorm_max")
     state = None
     if resume:
         state = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
@@ -355,6 +356,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
         memory_size = state["model_config"].get("memory_size", 0)
         memory_action = state["model_config"].get("memory_action", False)
         range_mask = state["model_config"].get("range_mask")
+        fire_rnorm_max = state["model_config"].get("fire_rnorm_max")
     model, reference = load_initial_model(init, device, memory_size, memory_action)
     # 記憶を持つネットワークは、軌跡を系列に区切って学習する
     sequence = (
@@ -365,6 +367,8 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     if range_mask is not None:
         # 初期値のチェックポイントの設定を上書きする。スナップショットにも残り、提出物も同じ mask になる
         model.config.range_mask = bool(range_mask)
+    if fire_rnorm_max is not None:
+        model.config.fire_rnorm_max = float(fire_rnorm_max)
     loss_config = LossConfig(**config["loss"])
     update_config = UpdateConfig(**config["update"])
     critic_update_config = UpdateConfig(**{**config["update"], **config["warmup"]["update"]})
