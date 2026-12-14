@@ -197,6 +197,8 @@ def _collect_metrics(collected) -> dict[str, Any]:
                 sum(r["winner"] in TEAMS and r["winner"] != r["side"] for r in results),
             ]
     trajectories = collected.trajectories
+    # *_per_match は学習中のモデルの1陣営・1試合あたり(軌跡あたり)。自己対戦の1試合からは両陣営の
+    # 2本、BenchMark などとの試合からは1本を数える
     metrics["kills_per_match"] = float(np.mean([t.kills for t in trajectories]))
     metrics["losses_per_match"] = float(np.mean([t.losses for t in trajectories]))
     metrics["guard_kills_per_match"] = float(np.mean([t.guard_kills for t in trajectories]))
@@ -401,6 +403,10 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
             generator.set_state(state["minibatch_rng"])
         update, best = state["update"], state["best"]
         log(f"再開: 更新 {update} 回目から、best は {best['path']}")
+        # 再開時に変えられる設定(報酬の重み、lr、相手の割合など)が、どの更新から効いたか追えるよう残す
+        (out_dir / f"config_u{update:05d}.json").write_text(
+            json.dumps(config, indent=2, ensure_ascii=False)
+        )
     else:
         (out_dir / "config.json").write_text(json.dumps(config, indent=2, ensure_ascii=False))
     with open(out_dir / "commit.txt", "a") as f:

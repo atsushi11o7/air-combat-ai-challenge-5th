@@ -293,6 +293,9 @@ def test_training_loop_warms_up_resumes_and_evaluates(tmp_path, async_collect):
     # 再開すると、評価の相手に best.pt が加わる
     result = run(config(4), tmp_path / "unused", log=lambda _: None)
     assert set(result["eval"]) == {"best", "anchor"}
+    # 再開のたびに、そのときの設定を再開した更新の番号付きで残す
+    assert json.loads((out_dir / "config_u00001.json").read_text())["updates"] == 2
+    assert json.loads((out_dir / "config_u00002.json").read_text())["updates"] == 4
 
     lines = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text().splitlines()]
     assert [r["update"] for r in lines] == [1, 2, 3, 4]
