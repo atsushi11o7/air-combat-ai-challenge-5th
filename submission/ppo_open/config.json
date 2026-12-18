@@ -1,0 +1,16 @@
+{
+    "interval": {
+        "unit": "time",
+        "step": 1.0,
+        "perceive": 1.0,
+        "control": 1.0,
+        "behave": 1.0
+    },
+    "opening_seconds": 250.0,
+    "opening_degrees": 50.0,
+    "opening_inner_return": 40.0,
+    "opening_outer_return": 80.0,
+    "opening_handoff_degrees": 10.0,
+    "opening_inner_accel": 0.5,
+    "opening_outer_accel": 1.0
+}
