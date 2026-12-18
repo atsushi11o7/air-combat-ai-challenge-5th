@@ -94,6 +94,9 @@ eval:
   matches: 60
   # 昇格の条件を満たしたら、別のカード(seed + 1)のこの試合数で確かめ直す。null なら確かめない
   confirm_matches: 64
+  # 今のモデルの行動を代表値にするか(提出物の args.json の deterministic に合わせる)。学習の試合は
+  # 常に分布からサンプルする
+  deterministic: false
   # 評価のカードは毎回同じにする
   seed: 12345
   # 昇格の条件(今のモデルから見た平均得点)

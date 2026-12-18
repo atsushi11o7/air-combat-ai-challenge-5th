@@ -158,8 +158,10 @@ def _snapshot(model: PolicyNetwork, update: int, **extra) -> dict[str, Any]:
     }
 
 
-def _frozen(model: PolicyNetwork, label: str, device, player: str) -> Entrant:
-    return Entrant(player, label, NeuralPolicy(copy.deepcopy(model), device))
+def _frozen(
+    model: PolicyNetwork, label: str, device, player: str, deterministic: bool = False
+) -> Entrant:
+    return Entrant(player, label, NeuralPolicy(copy.deepcopy(model), device, deterministic))
 
 
 def _opponent_kind(label: str) -> str:
@@ -252,6 +254,7 @@ def evaluate(
     seed: int,
     device,
     learner_player: str = "token",
+    deterministic: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """今のモデルを相手ごとに戦わせて集計する。カードは毎回同じ seed で作る(評価どうしを比べるため)。
 
@@ -263,11 +266,12 @@ def evaluate(
         seed: 対戦カードの seed。
         device: 推論のデバイス。
         learner_player: 今のモデルが使う player 名。
+        deterministic: 今のモデルの行動を代表値にするか。相手の選び方は変えない。
 
     Returns:
         相手の名前ごとの集計(arena.summarize の形)。
     """
-    player = _frozen(model, "current", device, learner_player)
+    player = _frozen(model, "current", device, learner_player, deterministic)
     return {
         name: summarize(
             run_matches(player, opponent, num_matches, env.num_workers, seed, log=_quiet, env=env)
@@ -322,7 +326,14 @@ def _decide_promotion(
         return True, None
     rivals = {k: v for k, v in targets.items() if k in ("best", ANCHOR)}
     confirm = evaluate(
-        env, model, rivals, confirm_matches, eval_config["seed"] + 1, device, learner_player
+        env,
+        model,
+        rivals,
+        confirm_matches,
+        eval_config["seed"] + 1,
+        device,
+        learner_player,
+        eval_config.get("deterministic", False),
     )
     confirm_scores = {name: s["mean_score"] for name, s in confirm.items()}
     log(f"[確認 {update}] " + " ".join(f"{n} {s:.3f}" for n, s in confirm_scores.items()))
@@ -544,6 +555,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                     config["eval"]["seed"],
                     device,
                     learner_player,
+                    config["eval"].get("deterministic", False),
                 )
                 scores = {name: s["mean_score"] for name, s in summaries.items()}
                 promoted, confirm = _decide_promotion(
