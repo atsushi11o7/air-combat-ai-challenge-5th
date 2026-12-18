@@ -53,6 +53,8 @@ event_rewards:
   kill: 0.0
   loss: 0.0
   guard_kill: 0.0
+  # 指定すると、勝敗の報酬をコンペの得点ではなく ±outcome にする(引き分けは0)
+  outcome: null
 league:
   self_play: 0.5
   pool: 0.3

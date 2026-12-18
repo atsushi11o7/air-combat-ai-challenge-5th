@@ -35,11 +35,22 @@ class EventRewards:
         loss: 自陣営の戦闘機が1機撃墜されるごと(負の値で罰)。
         guard_kill: 撃墜した敵が、自陣営の護衛対象機の近く(worker.GUARD_RADIUS 以内)にいた場合に
             ``kill`` に足す分。
+        outcome: 指定すると、試合の終わりの報酬をコンペの得点の代わりに、勝ち ``+outcome``、
+            負け ``-outcome``、引き分け 0 にする。None なら得点のまま。
     """
 
     kill: float = 0.0
     loss: float = 0.0
     guard_kill: float = 0.0
+    outcome: float | None = None
+
+    def terminal(self, winner: str, team: str, score_reward: float) -> float:
+        """試合の終わりの報酬。``score_reward`` はコンペの得点から作った報酬。"""
+        if self.outcome is None:
+            return score_reward
+        if winner not in TEAMS:
+            return 0.0
+        return self.outcome if winner == team else -self.outcome
 
     def of(self, events: dict[str, Any]) -> float:
         """ワーカーの出来事(``StepOutput.events`` の1陣営分)に対する報酬。"""
@@ -120,7 +131,10 @@ class MatchRecorder:
                 trajectory.shaping_terms[model] = trajectory.shaping_terms.get(model, 0.0) + value
             event_reward = self.event_rewards.of(events)
             trajectory.event_reward += event_reward
-            reward = output.rewards[team] + self.shaping_weight * events["shaping"] + event_reward
+            base = output.rewards[team]
+            if output.done and output.result is not None:
+                base = self.event_rewards.terminal(output.result["winner"], team, base)
+            reward = base + self.shaping_weight * events["shaping"] + event_reward
             if output.done and output.result is not None and disqualified(output.result, team):
                 reward += self.penalty_loss_reward
                 trajectory.penalty_loss += self.penalty_loss_reward
