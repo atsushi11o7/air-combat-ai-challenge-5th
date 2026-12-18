@@ -137,7 +137,7 @@ head の重みは4機で共有する。初期配置で各機を置く順番は�
 |---|---|---|
 | 旋回率 | MLP で -1〜+1 を 0.1 刻みにした21択の logit を出す(`yaw_bins`) | `yaw` (B, 4, 21) |
 | 加減速 | MLP で (α, β) を出す。softplus + 1 で1以上にする(分布の山を1つにする) | `accel` (B, 4, 2) |
-| 射撃目標 | 「撃たない」の logit(MLP)と、ポインタ5つを並べた6択。`legal_target` で選べない選択肢は -1e9。`range_mask` が有効なら、`target_in_range` が偽の選択肢も -1e9 | `target` (B, 4, 6) |
+| 射撃目標 | 「撃たない」の logit(MLP)と、ポインタ5つを並べた6択。`legal_target` で選べない選択肢は -1e9。`range_mask` が有効なら、`target_in_range` が偽の選択肢も -1e9。`fire_rnorm_max` を指定すると、自機から見た rNorm がその値以上の航跡の確率を「撃たない」にまとめる(logsumexp) | `target` (B, 4, 6) |
 | 価値 | 下の Critic | `value` (B,)。特権情報を渡したときだけ |
 
 - ポインタは、query と航跡 token の memory をそれぞれ線形層に通し、内積を √128 で割ったもの。航跡の枠を並べ替えると、logit も同じ順に並べ替わる
@@ -150,12 +150,13 @@ head の重みは4機で共有する。初期配置で各機を置く順番は�
 |---|---|
 | `sample(out)` | 旋回率と射撃目標は logit から抽選する。加減速は Beta 分布から 0〜1 を抽選し、-1〜+1 に写す。旋回率は選択肢の番号(`yaw`)と指令の値(`motion` の1列目)の両方を返す |
 | `sample(out, deterministic=True)` | 旋回率と射撃目標は最大の logit、加減速は Beta 分布の平均 |
-| `log_prob(out, action, fighter_valid)` | 旋回率(番号)・加減速・射撃目標を独立として足す。撃墜された機体の分は除く |
-| `entropy(out, fighter_valid)` | 同じく、生存している機体の分だけ足す |
+| `log_prob(out, action, fighter_valid, forced)` | 旋回率(番号)・加減速・射撃目標を独立として足す。撃墜された機体の分は除く。`forced` でルールが決めた機体は、射撃目標の分だけを足す |
+| `entropy(out, fighter_valid, forced)` | 同じく、生存している機体の分だけ足す |
+| `apply_forced(action, forced, num_yaw)` | ルールが決めた機体の行動を、実行される値に置き換える。旋回率の番号は、ルールの値に最も近い選択肢にする |
 
 - 加減速の log prob は 0〜1 の Beta 分布の値として計算する。-1〜+1 への写像による定数項は、PPO の確率の比で打ち消し合うので省く
 - 連続分布の entropy は負にもなる
-- 提出時に抽選するか平均を使うかは、PPO の学習で比べて決める
+- 提出物は `deterministic=True` にした。同じ重みで、抽選より anchor 戦の平均得点が 0.537 から 0.588 に上がった(各300試合。[rl-design.md](rl-design.md) の「結果」)
 
 ## Critic(学習時だけ)
 
