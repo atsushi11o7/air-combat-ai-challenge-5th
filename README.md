@@ -1,6 +1,6 @@
 # air-combat-ai-challenge-5th
 
-第5回空戦AIチャレンジ(ユース部門)に参加するためのリポジトリ。
+第5回空戦AIチャレンジ(ユース部門)に参加するためのリポジトリ。コンペは2026年12月18日に終了した。最終提出の内容と、試したことの結果は [docs/rl-design.md](docs/rl-design.md) の「結果」にまとめた。
 4機の戦闘機で自陣営の護衛対象機を守りつつ相手の護衛対象機の撃墜を目指す行動判断モデルを開発し、SIGNATE 上で他の参加者と対戦する。
 
 - コンペページ(ユース部門): https://user.competition.signate.jp/ja/competition/detail/?competition=42024ceef5064aa6a7f463aac3f26fc2&task=5564d022dac44dd498c97aa82efab260&tab=task
@@ -9,7 +9,9 @@
 - エージェントの実装方法: [docs/agent-implementation.md](docs/agent-implementation.md)
 - HandyRL による強化学習: [docs/handyrl.md](docs/handyrl.md)
 - 提出物の要件と組み立て方: [docs/submission.md](docs/submission.md)
-- 強化学習の設計: [docs/rl-design.md](docs/rl-design.md)
+- 強化学習の設計と結果: [docs/rl-design.md](docs/rl-design.md)
+- ネットワークの構造: [docs/network.md](docs/network.md)
+- 用語集: [docs/glossary.md](docs/glossary.md)
 - 開発ルール(エージェント向け): [AGENTS.md](AGENTS.md)
 
 ## セットアップ

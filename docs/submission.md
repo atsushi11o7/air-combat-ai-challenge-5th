@@ -1,7 +1,7 @@
 # 提出物の要件と組み立て方
 
 提出物が満たすべき条件と、このリポジトリで提出物を作る手順をまとめたもの。
-要件は配布物の `README.md`(「行動判断を行うプログラムの実装方法」「投稿時の注意点」)、`src/fight.py`・`src/validator.py`、`dockerfiles/` と運営回答に基づく。情報の基準日は2026年11月21日。
+要件は配布物の `README.md`(「行動判断を行うプログラムの実装方法」「投稿時の注意点」)、`src/fight.py`・`src/validator.py`、`dockerfiles/` と運営回答に基づく。要件の情報の基準日は2026年11月21日、組み立て方はコンペ終了時(2026年12月18日)の状態。
 
 ルールの全体は [competition-overview.md](competition-overview.md)、Agent の書き方は [agent-implementation.md](agent-implementation.md) を参照。
 
@@ -75,6 +75,10 @@
 | 提出物 | 内容 |
 |---|---|
 | `submission/bc/` | ニューラルネットの Policy(`policies/standalone.py` の `NeuralStandalonePolicy`)。TokenAgent を M方式で使い、判断は1秒ごと。`args.json` の `deterministic` で、行動をサンプルで選ぶか(`false`)最大確率で選ぶか(`true`)を切り替える |
+| `submission/ppo_open/` | `bc` と同じ Policy に、開始直後のルール(`config.json` の `opening_*`)を足したもの。最終提出に使った。`args.json` は `deterministic: true` と `fire_rnorm_max: 0.3`。場外のルールは `config.json` に `boundary_penalty` と `boundary_margin` を足すと有効になる(最終提出では使っていない) |
+
+- `args.json` で上書きできるのは、重みの形を変えない `fire_rnorm_max` だけ(`__init__.py` の `getUserPolicy`)
+- 開始直後のルールの値は、学習の player(`training/env/players.py` の `token_open`)と同じにする。違うと、学習していない動きになる
 
 テスト提出したルールベースは削除した(コミット `7b40149` に残る)。
 
