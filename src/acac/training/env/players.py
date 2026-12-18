@@ -56,6 +56,24 @@ def _token_config() -> dict[str, Any]:
     }
 
 
+def _opening_config() -> dict[str, Any]:
+    # 開始直後のルール(agents/opening.py)を使う。外側は80秒、内側は40秒まで外へ50度
+    return _token_config() | {
+        "opening_seconds": 250.0,
+        "opening_degrees": 50.0,
+        "opening_inner_return": 40.0,
+        "opening_outer_return": 80.0,
+        "opening_handoff_degrees": 10.0,
+        "opening_inner_accel": 0.5,
+        "opening_outer_accel": 1.0,
+    }
+
+
+def _guard_config() -> dict[str, Any]:
+    # 開始直後のルールに、場外の失格を防ぐルール(agents/boundary.py)を足す
+    return _opening_config() | {"boundary_penalty": 2.0, "boundary_margin": 5000.0}
+
+
 def _benchmark_agent():
     from BasicAirToAirCombatModels01 import BasicAACRuleBasedAgent01
 
@@ -81,6 +99,21 @@ PLAYERS = {
         model_id="token",
         agent_class=_token_agent,
         model_config=_token_config,
+        is_single=False,
+        policy=None,
+    ),
+    # token に開始直後のルールを足したもの
+    "token_open": Player(
+        model_id="tokenopen",
+        agent_class=_token_agent,
+        model_config=_opening_config,
+        is_single=False,
+        policy=None,
+    ),
+    "token_guard": Player(
+        model_id="tokenguard",
+        agent_class=_token_agent,
+        model_config=_guard_config,
         is_single=False,
         policy=None,
     ),

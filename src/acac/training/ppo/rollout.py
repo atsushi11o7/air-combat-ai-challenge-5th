@@ -11,7 +11,7 @@ from typing import Any
 import torch
 
 from ...evaluation.arena import Entrant
-from ...models.network import PolicyNetwork, collate, log_prob, sample
+from ...models.network import PolicyNetwork, apply_forced, collate, log_prob, sample
 from ..env.batching import gather, requests_of, respond, send_responses
 from ..env.matchmaking import MatchMaker
 from ..env.score import TEAMS
@@ -243,7 +243,7 @@ class Learner:
         else:
             obs = collate(observations, self.device)
             out = self.model(obs, stack_tree(privileged, self.device), state=state)
-        action = sample(out)
+        action = apply_forced(sample(out), obs.get("forced"), out.yaw.shape[-1])
         states_in = None
         if out.state is not None:
             # 前の行動を持つネットワークでは、選んだ行動も次の時刻に持ち越す
@@ -251,7 +251,7 @@ class Learner:
             for (slot, episode), memory in zip(keys, new_state, strict=True):
                 self.memories[slot] = (episode, memory)
             states_in = state.cpu().numpy()
-        logp = log_prob(out, action, obs["fighter_valid"]).cpu().numpy()
+        logp = log_prob(out, action, obs["fighter_valid"], obs.get("forced")).cpu().numpy()
         value = out.value.cpu().numpy()
         action = {k: v.cpu().numpy() for k, v in action.items()}
         return [
@@ -282,12 +282,15 @@ class Collected:
     failures: int = 0
 
 
-def make_cards(opponents: list[Entrant | str], seed: int) -> list[dict[str, Any]]:
+def make_cards(
+    opponents: list[Entrant | str], seed: int, learner_player: str = LEARNER_PLAYER
+) -> list[dict[str, Any]]:
     """試合ごとの相手の指定から対戦カードを作る。学習中のモデルの陣営は試合ごとに入れ替える。
 
     Args:
         opponents: 試合ごとの相手。``"self"`` は自己対戦(両陣営とも学習中のモデル)。
         seed: 対戦カードの seed。
+        learner_player: 学習中のモデルが使う player 名。
 
     Returns:
         対戦カードのリスト。``side``、``opponent``、``learner_teams`` を足したもの。
@@ -297,8 +300,8 @@ def make_cards(opponents: list[Entrant | str], seed: int) -> list[dict[str, Any]
     for i, opponent in enumerate(opponents):
         side, other = TEAMS[i % 2], TEAMS[1 - i % 2]
         self_play = opponent == SELF_PLAY
-        player = LEARNER_PLAYER if self_play else opponent.player
-        card = maker.make({side: LEARNER_PLAYER, other: player})
+        player = learner_player if self_play else opponent.player
+        card = maker.make({side: learner_player, other: player})
         card["side"] = side
         card["opponent"] = SELF_PLAY if self_play else opponent.label
         card["learner_teams"] = sorted([side, other]) if self_play else [side]
@@ -317,6 +320,7 @@ def collect(
     event_rewards: EventRewards | None = None,
     max_wait: float = 0.005,
     log=print,
+    learner_player: str = LEARNER_PLAYER,
 ) -> Collected:
     """試合を最後まで回して、学習中のモデルの記録を集める。
 
@@ -333,6 +337,7 @@ def collect(
         event_rewards: 撃墜・被撃墜への途中の報酬(``MatchRecorder`` を参照)。
         max_wait: 観測をまとめるとき、最初の1件が届いてから待つ秒数の上限。
         log: 途中経過を出す関数。
+        learner_player: 学習中のモデルが使う player 名。
 
     Returns:
         集めた記録と試合の結果。
@@ -351,7 +356,7 @@ def collect(
         if hasattr(entrant.policy, "reset"):
             entrant.policy.reset()
     collected = Collected()
-    pending = list(reversed(make_cards(opponents, seed)))
+    pending = list(reversed(make_cards(opponents, seed, learner_player)))
     total = len(pending)
     running: dict[int, dict[str, Any]] = {}
     recorders: dict[int, MatchRecorder] = {}

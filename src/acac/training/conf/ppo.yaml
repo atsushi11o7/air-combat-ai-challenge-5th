@@ -7,6 +7,9 @@ resume: null
 init: ${acac_interim:}/bc/yaw21_w10/20261209-033040/best.pt
 # anchor(相手の割合と昇格の条件)にするチェックポイント。null なら init と同じ
 anchor: null
+# 学習中のモデル(と過去の重み)が使う player。token_open は開始直後のルール(agents/opening.py)を使う。
+# anchor は常に token(ルールなし)
+learner_player: token
 seed: 0
 device: cuda
 # 物理8コアで、収集が最も速かった数(16: 772、20: 849、24: 844 steps/s。実測)

@@ -325,7 +325,7 @@ _EVAL = {"promote_vs_best": 0.55, "promote_vs_anchor": 0.6, "seed": 1, "confirm_
 def _fake_evaluate(monkeypatch, scores):
     calls = []
 
-    def evaluate(env, model, opponents, num_matches, seed, device):
+    def evaluate(env, model, opponents, num_matches, seed, device, *args):
         calls.append((sorted(opponents), num_matches, seed))
         return {name: {"mean_score": scores[name]} for name in opponents}
 

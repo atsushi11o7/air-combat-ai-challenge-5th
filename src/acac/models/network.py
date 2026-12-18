@@ -148,8 +148,12 @@ def collate(observations: list[dict], device: torch.device | str = "cpu") -> dic
     """
 
     stack = np.stack
+    extra = {}
+    if "forced" in observations[0]:
+        extra["forced"] = stack([o["forced"] for o in observations])
     return to_device(
         {
+            **extra,
             "tokens": {
                 name: stack([o["tokens"][name] for o in observations]) for name in spec.TOKEN_SPECS
             },
@@ -615,8 +619,40 @@ def sample(out: PolicyOutput, deterministic: bool = False) -> dict[str, torch.Te
     return {"motion": motion, "yaw": yaw, "target": target}
 
 
+def apply_forced(
+    action: dict[str, torch.Tensor], forced: torch.Tensor | None, num_yaw: int
+) -> dict[str, torch.Tensor]:
+    """ルールが向きと加減速を決めた機体の行動を、実際に実行される値に置き換える。
+
+    Args:
+        action: sample が返した行動。
+        forced: (B, 機体, 3) の [ルールが決めたか, yaw, accel]。None なら置き換えない。
+        num_yaw: 旋回率の選択肢の数。
+
+    Returns:
+        置き換えた行動。``yaw`` はルールの値に最も近い選択肢の番号。
+    """
+    if forced is None:
+        return action
+    flag = forced[..., 0] > 0.5
+    motion = torch.where(
+        flag[..., None], forced[..., 1:3].to(action["motion"].dtype), action["motion"]
+    )
+    values = yaw_values(num_yaw, forced.device)
+    nearest = (forced[..., 1, None] - values).abs().argmin(dim=-1)
+    return {**action, "motion": motion, "yaw": torch.where(flag, nearest, action["yaw"])}
+
+
+def _motion_valid(fighter_valid: torch.Tensor, forced: torch.Tensor | None) -> torch.Tensor:
+    # 向きと加減速をルールが決めた機体は、モデルが選んでいないので確率と entropy に入れない
+    return fighter_valid if forced is None else fighter_valid & (forced[..., 0] <= 0.5)
+
+
 def log_prob(
-    out: PolicyOutput, action: dict[str, torch.Tensor], fighter_valid: torch.Tensor
+    out: PolicyOutput,
+    action: dict[str, torch.Tensor],
+    fighter_valid: torch.Tensor,
+    forced: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """行動の log prob を、生存している機体の分だけ足す。
 
@@ -627,6 +663,7 @@ def log_prob(
         out: ネットワークの出力。
         action: sample が返した形の行動(``motion`` の加減速と ``yaw``、``target`` を使う)。
         fighter_valid: (B, 機体) の bool。観測の時点で生存していた機体。
+        forced: 観測の ``forced``。ルールが決めた機体は、射撃目標の分だけを足す。
 
     Returns:
         (B,) の log prob。
@@ -634,11 +671,14 @@ def log_prob(
     unit = ((action["motion"][..., 1] + 1.0) / 2.0).clamp(BETA_EPS, 1.0 - BETA_EPS)
     per_fighter = _accel_distribution(out).log_prob(unit)
     per_fighter = per_fighter + _categorical(out.yaw).log_prob(action["yaw"])
-    per_fighter = per_fighter + _categorical(out.target).log_prob(action["target"])
-    return (per_fighter * fighter_valid.to(per_fighter.dtype)).sum(-1)
+    per_fighter = per_fighter * _motion_valid(fighter_valid, forced).to(per_fighter.dtype)
+    target = _categorical(out.target).log_prob(action["target"])
+    return (per_fighter + target * fighter_valid.to(target.dtype)).sum(-1)
 
 
-def entropy(out: PolicyOutput, fighter_valid: torch.Tensor) -> torch.Tensor:
+def entropy(
+    out: PolicyOutput, fighter_valid: torch.Tensor, forced: torch.Tensor | None = None
+) -> torch.Tensor:
     """行動の分布の entropy を、生存している機体の分だけ足す。
 
     Args:
@@ -650,5 +690,6 @@ def entropy(out: PolicyOutput, fighter_valid: torch.Tensor) -> torch.Tensor:
     """
     per_fighter = _accel_distribution(out).entropy()
     per_fighter = per_fighter + _categorical(out.yaw).entropy()
-    per_fighter = per_fighter + _categorical(out.target).entropy()
-    return (per_fighter * fighter_valid.to(per_fighter.dtype)).sum(-1)
+    per_fighter = per_fighter * _motion_valid(fighter_valid, forced).to(per_fighter.dtype)
+    target = _categorical(out.target).entropy()
+    return (per_fighter + target * fighter_valid.to(target.dtype)).sum(-1)

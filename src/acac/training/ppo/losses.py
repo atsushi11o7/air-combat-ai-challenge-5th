@@ -119,10 +119,11 @@ def ppo_loss(
     if config.normalize_advantage and len(advantages) > 1:
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
-    new_log_probs = log_prob(out, batch.actions, fighter_valid)
+    forced = batch.obs.get("forced")
+    new_log_probs = log_prob(out, batch.actions, fighter_valid, forced)
     loss_pi, metrics = policy_loss(new_log_probs, batch.old_log_probs, advantages, config.clip)
     loss_v = (out.value - batch.returns).pow(2).mean()
-    ent = entropy(out, fighter_valid).mean()
+    ent = entropy(out, fighter_valid, forced).mean()
     loss = loss_pi + config.value_weight * loss_v - config.entropy_weight * ent
     penalty = torch.zeros((), device=loss.device)
     if reference is not None and config.reference_weight > 0:

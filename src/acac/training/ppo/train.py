@@ -158,8 +158,8 @@ def _snapshot(model: PolicyNetwork, update: int, **extra) -> dict[str, Any]:
     }
 
 
-def _frozen(model: PolicyNetwork, label: str, device) -> Entrant:
-    return Entrant("token", label, NeuralPolicy(copy.deepcopy(model), device))
+def _frozen(model: PolicyNetwork, label: str, device, player: str) -> Entrant:
+    return Entrant(player, label, NeuralPolicy(copy.deepcopy(model), device))
 
 
 def _opponent_kind(label: str) -> str:
@@ -251,6 +251,7 @@ def evaluate(
     num_matches: int,
     seed: int,
     device,
+    learner_player: str = "token",
 ) -> dict[str, dict[str, Any]]:
     """今のモデルを相手ごとに戦わせて集計する。カードは毎回同じ seed で作る(評価どうしを比べるため)。
 
@@ -261,11 +262,12 @@ def evaluate(
         num_matches: 相手ごとの試合数。
         seed: 対戦カードの seed。
         device: 推論のデバイス。
+        learner_player: 今のモデルが使う player 名。
 
     Returns:
         相手の名前ごとの集計(arena.summarize の形)。
     """
-    player = _frozen(model, "current", device)
+    player = _frozen(model, "current", device, learner_player)
     return {
         name: summarize(
             run_matches(player, opponent, num_matches, env.num_workers, seed, log=_quiet, env=env)
@@ -292,6 +294,7 @@ def _decide_promotion(
     device,
     log,
     update: int,
+    learner_player: str = "token",
 ) -> tuple[bool, dict[str, dict[str, Any]] | None]:
     """昇格させるかを決める。
 
@@ -318,7 +321,9 @@ def _decide_promotion(
     if not confirm_matches:
         return True, None
     rivals = {k: v for k, v in targets.items() if k in ("best", ANCHOR)}
-    confirm = evaluate(env, model, rivals, confirm_matches, eval_config["seed"] + 1, device)
+    confirm = evaluate(
+        env, model, rivals, confirm_matches, eval_config["seed"] + 1, device, learner_player
+    )
     confirm_scores = {name: s["mean_score"] for name, s in confirm.items()}
     log(f"[確認 {update}] " + " ".join(f"{n} {s:.3f}" for n, s in confirm_scores.items()))
     return _passes_promotion(confirm_scores, eval_config), confirm
@@ -374,6 +379,8 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     if fire_rnorm_max is not None:
         model.config.fire_rnorm_max = float(fire_rnorm_max)
     event_rewards = EventRewards(**(config.get("event_rewards") or {}))
+    # 学習中のモデル(と、その過去の重み)が使う player。token_open は開始直後のルールを使う
+    learner_player = config.get("learner_player", "token")
     loss_config = LossConfig(**config["loss"])
     update_config = UpdateConfig(**config["update"])
     critic_update_config = UpdateConfig(**{**config["update"], **config["warmup"]["update"]})
@@ -386,7 +393,9 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     league = League(
         LeagueConfig(**config["league"]),
         anchor,
-        lambda path: Entrant("token", f"{POOL}:{Path(path).stem}", NeuralPolicy.load(path, device)),
+        lambda path: Entrant(
+            learner_player, f"{POOL}:{Path(path).stem}", NeuralPolicy.load(path, device)
+        ),
     )
     rng = np.random.default_rng(config["seed"])
     update = 0
@@ -414,7 +423,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     best_entrant = (
         anchor
         if best["update"] is None
-        else Entrant("token", "best", NeuralPolicy.load(Path(best["path"]), device))
+        else Entrant(learner_player, "best", NeuralPolicy.load(Path(best["path"]), device))
     )
 
     collector = BackgroundCollector(model, device, cuda_graphs=config.get("cuda_graphs", False))
@@ -440,6 +449,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 sequence=sequence,
                 event_rewards=event_rewards,
                 log=_quiet,
+                learner_player=learner_player,
             )
             return weight
 
@@ -527,11 +537,17 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 for name in config["eval"]["benchmarks"]:
                     targets[name] = name
                 summaries = evaluate(
-                    env, model, targets, config["eval"]["matches"], config["eval"]["seed"], device
+                    env,
+                    model,
+                    targets,
+                    config["eval"]["matches"],
+                    config["eval"]["seed"],
+                    device,
+                    learner_player,
                 )
                 scores = {name: s["mean_score"] for name, s in summaries.items()}
                 promoted, confirm = _decide_promotion(
-                    env, model, targets, scores, config["eval"], device, log, update
+                    env, model, targets, scores, config["eval"], device, log, update, learner_player
                 )
                 if confirm is not None:
                     result["confirm"] = confirm
@@ -539,7 +555,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                     promoted_snapshot = _snapshot(model, update, eval=summaries, confirm=confirm)
                     path = out_dir / f"best-u{update:05d}.pt"
                     best = {"path": str(path), "update": update}
-                    best_entrant = _frozen(model, "best", device)
+                    best_entrant = _frozen(model, "best", device, learner_player)
                 result["eval"] = {name: s for name, s in summaries.items()}
                 result["promoted"] = promoted
                 log(

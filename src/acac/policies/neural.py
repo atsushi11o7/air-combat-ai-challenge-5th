@@ -11,7 +11,7 @@ from pathlib import Path
 
 import torch
 
-from ..models.network import ModelConfig, PolicyNetwork, collate, sample
+from ..models.network import ModelConfig, PolicyNetwork, apply_forced, collate, sample
 
 
 class NeuralPolicy:
@@ -85,8 +85,10 @@ class NeuralPolicy:
                 stored = self.memories.get(slot)
                 memories.append(stored[1] if stored is not None and stored[0] == episode else zero)
             state = torch.stack(memories)
-        out = self.model(collate(observations, self.device), state=state)
+        obs = collate(observations, self.device)
+        out = self.model(obs, state=state)
         action = sample(out, self.deterministic)
+        action = apply_forced(action, obs.get("forced"), out.yaw.shape[-1])
         if out.state is not None:
             # 前の行動を持つネットワークでは、選んだ行動も次の時刻に持ち越す
             new_state = self.model.with_action(out.state, action)

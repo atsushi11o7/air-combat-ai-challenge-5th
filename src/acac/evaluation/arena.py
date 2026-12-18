@@ -27,6 +27,10 @@ from ..training.paths import INTERIM_DIR
 
 NUM_FIGHTERS = 4
 CHECKPOINT_PREFIX = "ckpt:"
+# 開始直後のルール(agents/opening.py)を使うチェックポイント
+OPENING_PREFIX = "open:"
+# 開始直後のルールと場外のルール(agents/boundary.py)を使うチェックポイント
+GUARD_PREFIX = "guard:"
 
 
 @dataclass(frozen=True)
@@ -58,14 +62,16 @@ def make_entrant(spec: str, device: str = "cpu", deterministic: bool = False) ->
     Raises:
         ValueError: 名前が ``players.PLAYERS`` にない場合。
     """
-    if spec.startswith(CHECKPOINT_PREFIX):
+    if spec.startswith((CHECKPOINT_PREFIX, OPENING_PREFIX, GUARD_PREFIX)):
         from ..policies.neural import NeuralPolicy
 
-        path = Path(spec[len(CHECKPOINT_PREFIX) :])
+        path = Path(spec.split(":", 1)[1])
         policy = NeuralPolicy.load(path, device, deterministic)
         # 例: data/interim/bc/first/20261208-185301/best.pt → first-20261208-185301-best
         label = f"{path.parent.parent.name}-{path.parent.name}-{path.stem}-{policy.mode}"
-        return Entrant("token", label, policy)
+        prefixes = {OPENING_PREFIX: "token_open", GUARD_PREFIX: "token_guard"}
+        player = next((v for k, v in prefixes.items() if spec.startswith(k)), "token")
+        return Entrant(player, label, policy)
     if spec not in PLAYERS:
         raise ValueError(f"不明な player: {spec}")
     return Entrant(spec, spec)
