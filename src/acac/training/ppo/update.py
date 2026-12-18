@@ -30,6 +30,30 @@ def _minibatches(size: int, minibatch_size: int, generator: torch.Generator | No
     return order.split(minibatch_size)
 
 
+def _ppo_minibatches(batch: Batch, minibatch_size: int, generator: torch.Generator | None):
+    """ミニバッチと、ppo_loss に渡す系列の引数を順に返す。
+
+    記憶を持つネットワークの系列があれば系列ごとに混ぜ、1つのミニバッチのステップ数(burn-in と
+    埋めた分を含む)を minibatch_size 程度に揃える。
+    """
+    device = batch.returns.device
+    sequences = batch.sequences
+    if sequences is None:
+        for indices in _minibatches(len(batch), minibatch_size, generator, device):
+            yield batch.index(indices), {}
+        return
+    width = sequences.index.shape[1]
+    for chosen in _minibatches(len(sequences), max(1, minibatch_size // width), generator, device):
+        yield (
+            batch.index(sequences.index[chosen].reshape(-1)),
+            {
+                "state": sequences.state[chosen],
+                "sequence_length": width,
+                "mask": sequences.loss_mask[chosen].reshape(-1),
+            },
+        )
+
+
 def _mean(history: dict[str, list[float]]) -> dict[str, float]:
     return {k: sum(v) / len(v) for k, v in history.items()}
 
@@ -59,10 +83,9 @@ def ppo_update(
     """
     model.train()
     history = defaultdict(list)
-    device = batch.returns.device
     for _ in range(update_config.epochs):
-        for indices in _minibatches(len(batch), update_config.minibatch_size, generator, device):
-            loss, metrics = ppo_loss(model, batch.index(indices), loss_config, reference)
+        for mini, extra in _ppo_minibatches(batch, update_config.minibatch_size, generator):
+            loss, metrics = ppo_loss(model, mini, loss_config, reference, **extra)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             metrics["grad_norm"] = nn.utils.clip_grad_norm_(

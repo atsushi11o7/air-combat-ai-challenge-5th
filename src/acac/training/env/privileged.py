@@ -82,6 +82,35 @@ class AssetIndex:
         self.aircraft = sorted(aircraft, key=lambda item: item[1])
         self.missiles = list(manager.getAssets(lambda a: isinstance(a, Missile)))
 
+    def guard_kills(self, alive_before: set[str], radius: float) -> dict[str, int]:
+        """前回から撃墜された敵の戦闘機のうち、自陣営の護衛対象機の近くにいたものの数。
+
+        Args:
+            alive_before: 前回の時点で生存していた戦闘機(護衛対象機を除く)の full name。
+            radius: 護衛対象機からの水平距離の上限 [m]。
+
+        Returns:
+            陣営名から、その陣営が撃墜した敵の戦闘機のうち、撃墜時に自陣営の(生存している)
+            護衛対象機から radius 以内にいたものの数への対応。
+        """
+        escorts = {}
+        for team, _, escort, weak in self.aircraft:
+            if escort and weak().isAlive():
+                escorts[team] = weak().motion.transformTo(self.crs).pos()
+        counts = {team: 0 for team in self.teams}
+        for team, name, escort, weak in self.aircraft:
+            if escort or name not in alive_before or weak().isAlive():
+                continue
+            pos = weak().motion.transformTo(self.crs).pos()
+            for defender, escort_pos in escorts.items():
+                if defender != team and math.hypot(*(pos[:2] - escort_pos[:2])) <= radius:
+                    counts[defender] += 1
+        return counts
+
+    def fighter_names_alive(self) -> set[str]:
+        """生存している戦闘機(護衛対象機を除く)の full name。"""
+        return {name for _, name, escort, weak in self.aircraft if not escort and weak().isAlive()}
+
     def fighters_alive(self) -> dict[str, int]:
         """陣営ごとの生存している戦闘機(護衛対象機を除く)の数。
 

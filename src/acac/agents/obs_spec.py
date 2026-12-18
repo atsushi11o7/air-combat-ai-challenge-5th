@@ -149,7 +149,7 @@ TOKENS = (
 TOKEN_SPECS = {spec.name: spec for spec in TOKENS}
 
 
-def observation_space() -> spaces.Dict:
+def observation_space(forced: bool = False) -> spaces.Dict:
     """makeObs が返す観測の形を作る。
 
     観測は次のキーを持つ辞書。
@@ -162,11 +162,17 @@ def observation_space() -> spaces.Dict:
       射程(Rmax)の内側か。列0(撃たない)と、航跡のない枠は真。射程で射撃目標を絞るモデル
       (``ModelConfig.range_mask``)だけが ``legal_target`` に重ねて使う。
 
+    Args:
+        forced: 開始直後のルールを使う Agent か。True なら ``forced``: (機体, 3) の float32 配列
+            [ルールが決めたか, yaw, accel] を足す。
+
     Returns:
         観測の空間。
     """
+    extra = {"forced": spaces.Box(-1.0, 1.0, (NUM_FIGHTERS, 3), dtype=FLOAT)} if forced else {}
     return spaces.Dict(
         {
+            **extra,
             "tokens": spaces.Dict(
                 {
                     s.name: spaces.Box(-np.inf, np.inf, (s.max_count, s.dim), dtype=FLOAT)

@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from torch import nn
 from torch.distributions import Beta, Categorical
+from torch.nn import functional as F
 
 from ..agents import obs_spec as spec
 
@@ -36,6 +37,16 @@ class ModelConfig:
         range_mask: 目標が今の速度のまま飛び続けたときの射程(Rmax)の外にいる航跡を、射撃目標に
             選べなくする(観測の ``target_in_range``)。射程の外からの発射は当たりにくく(約6〜8%)、
             それで序盤に弾を撃ち尽くして引き分けになっていた。
+        memory_size: 機体ごとの記憶(LSTM の隠れ状態)の次元。0 なら記憶を持たない。観測は1時点だけで、
+            レーダの覆域の外に出た敵や、確率的な探知で一時的に見えなくなった敵を覚えていられないため。
+        fire_rnorm_max: 自機から見た rNorm(航跡の token の ``rnorm_<自機>``)がこの値以上の航跡を
+            撃たない。消した選択肢の確率は「撃たない」にまとめる(logsumexp)。射程の mask のように
+            残りの選択肢へ配り直すと、モデルが選ばない別の航跡を撃ってしまうため。rNorm は相手が
+            背を向けたときの射程(RTail)で 0、こちらを向いたときの射程(RHead)で 1。None なら使わない。
+        memory_action: 前の時刻の自機の行動(旋回率の選択肢・加減速・撃ったか)を、query につなげて
+            LSTM の入力にする。
+            行動は確率的に選ぶので、どれが選ばれたかは観測からも記憶からも分からない。機体の応答の
+            遅れの間は、向きや速度からも命令が分からない。記憶を持つときだけ使える。
     """
 
     d_model: int = 128
@@ -47,6 +58,14 @@ class ModelConfig:
     yaw_bins: int = 21
     privileged_dims: dict[str, int] = field(default_factory=dict)
     range_mask: bool = False
+    memory_size: int = 0
+    memory_action: bool = False
+    fire_rnorm_max: float | None = None
+
+    @property
+    def action_features(self) -> int:
+        """前の時刻の行動の特徴量の数(旋回率の選択肢の one-hot、加減速、撃ったか)。"""
+        return self.yaw_bins + 2
 
 
 @dataclass
@@ -58,12 +77,17 @@ class PolicyOutput:
         accel: (B, 機体, 2)。加減速の Beta 分布の (α, β)。
         target: (B, 機体, 射撃目標)。射撃目標の logit。選べない選択肢は ILLEGAL_LOGIT。
         value: (B,)。陣営の価値。特権情報を渡したときだけ入る。
+        state: (B, 2, 機体, memory_size)。次の時刻に渡す記憶(LSTM の h と c)。記憶を持つときだけ入る。
+            系列で計算したときは、各系列の最後の時刻の後の記憶。``memory_action`` のときは3行目に
+            前の時刻の行動を持ち (B, 3, 機体, memory_size)、1時刻だけ進めたときは行動を選んだ後に
+            ``PolicyNetwork.with_action`` で書き込む。
     """
 
     yaw: torch.Tensor
     accel: torch.Tensor
     target: torch.Tensor
     value: torch.Tensor | None = None
+    state: torch.Tensor | None = None
 
 
 def _leaves(tree, prefix=()):
@@ -124,8 +148,12 @@ def collate(observations: list[dict], device: torch.device | str = "cpu") -> dic
     """
 
     stack = np.stack
+    extra = {}
+    if "forced" in observations[0]:
+        extra["forced"] = stack([o["forced"] for o in observations])
     return to_device(
         {
+            **extra,
             "tokens": {
                 name: stack([o["tokens"][name] for o in observations]) for name in spec.TOKEN_SPECS
             },
@@ -141,6 +169,34 @@ def collate(observations: list[dict], device: torch.device | str = "cpu") -> dic
         },
         device,
     )
+
+
+_RNORM_FEATURES = [spec.TOKEN_SPECS["track"].index(f"rnorm_{i}") for i in range(spec.NUM_FIGHTERS)]
+
+
+def _fold_far_targets(
+    target: torch.Tensor, legal: torch.Tensor, tracks: torch.Tensor, rnorm_max: float
+) -> torch.Tensor:
+    """rNorm が rnorm_max 以上の射撃目標の確率を、「撃たない」(列0)にまとめる。
+
+    Args:
+        target: (B, 機体, 射撃目標) の logit。選べない選択肢は ILLEGAL_LOGIT 済み。
+        legal: target と同じ形の、選べる選択肢の mask。
+        tracks: (B, 航跡, 特徴量) の航跡の token。
+        rnorm_max: これ以上の rNorm の航跡を撃たない。
+
+    Returns:
+        遠い航跡の logit を ILLEGAL_LOGIT にし、その確率を列0に足した logit。
+    """
+    rnorm = tracks[..., _RNORM_FEATURES].transpose(1, 2)  # (B, 機体, 航跡)
+    far = legal[..., 1:] & (rnorm >= rnorm_max)
+    illegal = torch.full_like(target[..., 1:], ILLEGAL_LOGIT)
+    folded = torch.logsumexp(
+        torch.cat([target[..., :1], torch.where(far, target[..., 1:], illegal)], dim=-1),
+        dim=-1,
+        keepdim=True,
+    )
+    return torch.cat([folded, torch.where(far, illegal, target[..., 1:])], dim=-1)
 
 
 class TokenEmbedding(nn.Module):
@@ -262,6 +318,19 @@ class PolicyNetwork(nn.Module):
         self.own_slice, self.track_slice = offsets["own"], offsets["track"]
 
         self.query_proj = nn.Linear(d, d)
+        self.memory_cell = None
+        # 前の時刻の行動を、query につなげて LSTM の入力にする(記憶を持つときだけ)
+        self.remembers_action = config.memory_size > 0 and config.memory_action
+        if self.remembers_action and config.memory_size < config.action_features:
+            raise ValueError("前の行動を入れるには memory_size が行動の特徴量の数以上であること")
+        if config.memory_size > 0:
+            # 機体ごとの query を LSTM に通し、出力を query に足す。足す線形層を0で初期化するので、
+            # 記憶を持たないネットワークの重みを読み込んだ直後は、記憶がないときと出力が一致する
+            inputs = d + (config.action_features if self.remembers_action else 0)
+            self.memory_cell = nn.LSTMCell(inputs, config.memory_size)
+            self.memory_out = nn.Linear(config.memory_size, d)
+            nn.init.zeros_(self.memory_out.weight)
+            nn.init.zeros_(self.memory_out.bias)
         self.decoder = nn.ModuleList(DecoderLayer(config) for _ in range(config.decoder_layers))
         self.decoder_norm = nn.LayerNorm(d)
 
@@ -280,8 +349,119 @@ class PolicyNetwork(nn.Module):
             self.privileged_norm = nn.LayerNorm(d)
             self.value_head = _mlp(3 * d, d, 1)
 
+    def initial_state(self, batch: int, device=None) -> torch.Tensor | None:
+        """試合の始めの記憶(ゼロ)。
+
+        Args:
+            batch: バッチの大きさ。
+            device: テンソルを置くデバイス。
+
+        Returns:
+            (batch, 2, 機体, memory_size) のゼロ(前の行動を持つときは (batch, 3, …))。記憶を
+            持たないときは None。
+        """
+        if self.memory_cell is None:
+            return None
+        rows = 3 if self.remembers_action else 2
+        return torch.zeros(batch, rows, spec.NUM_FIGHTERS, self.config.memory_size, device=device)
+
+    def action_features(self, action: dict[str, torch.Tensor]) -> torch.Tensor:
+        """行動を、LSTM に入れる特徴量にする。
+
+        射撃目標の番号は入れない。航跡の枠の並びは時刻ごとに変わり、番号の意味が保てないため。
+
+        Args:
+            action: ``sample`` が返した形の行動(``yaw``、``motion``、``target``)。
+
+        Returns:
+            (…, 機体, action_features)。
+        """
+        yaw = F.one_hot(action["yaw"].long(), self.config.yaw_bins).float()
+        accel = action["motion"][..., 1:2].float()
+        fired = (action["target"] != 0).float().unsqueeze(-1)
+        return torch.cat([yaw, accel, fired], dim=-1)
+
+    def with_action(self, state: torch.Tensor, action: dict[str, torch.Tensor]) -> torch.Tensor:
+        """次の時刻に渡す記憶に、選んだ行動を書き込む。
+
+        Args:
+            state: ``forward`` が返した記憶 (B, 3, 機体, memory_size)。
+            action: その出力から ``sample`` で選んだ行動。
+
+        Returns:
+            3行目の先頭に行動の特徴量を入れた記憶。前の行動を持たないネットワークでは state のまま。
+        """
+        if not self.remembers_action:
+            return state
+        state = state.clone()
+        features = self.action_features(action).to(state.dtype)
+        state[:, 2] = 0.0
+        state[:, 2, :, : features.shape[-1]] = features
+        return state
+
+    def _remember(
+        self,
+        query: torch.Tensor,
+        state: torch.Tensor | None,
+        sequence_length: int | None,
+        actions: dict[str, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """query を LSTM に通して記憶を更新し、記憶の出力を足した query を返す。
+
+        Args:
+            query: (N, 機体, d_model)。系列のときは N = 系列の数 × sequence_length で、各系列の
+                時刻が連続して並ぶ。
+            state: (系列の数, 2, 機体, memory_size)。None ならゼロ。前の行動を持つときは3行目が
+                系列の最初の時刻の前の行動。
+            sequence_length: 系列の長さ。None なら1時刻だけ進める。
+            actions: 系列の各時刻で選んだ行動(query と同じ並び)。前の行動を持つネットワークで
+                系列を流すとき、2時刻目からの前の行動に使う。
+
+        Returns:
+            記憶を足した query と、最後の時刻の後の記憶。
+        """
+        steps = sequence_length or 1
+        count, fighters, d = query.shape[0] // steps, query.shape[1], query.shape[2]
+        if state is None:
+            state = self.initial_state(count, query.device)
+        h = state[:, 0].reshape(count * fighters, -1).to(query.dtype)
+        c = state[:, 1].reshape(count * fighters, -1).to(query.dtype)
+        sequence = query.view(count, steps, fighters, d)
+        inputs = sequence
+        last_action = None
+        if self.remembers_action:
+            width = self.config.action_features
+            previous = state[:, 2, :, :width].to(query.dtype).unsqueeze(1)
+            if steps > 1:
+                if actions is None:
+                    raise ValueError("前の行動を持つネットワークで系列を流すには actions が要る")
+                taken = self.action_features(actions).to(query.dtype)
+                taken = taken.view(count, steps, fighters, width)
+                previous = torch.cat([previous, taken[:, :-1]], dim=1)
+                last_action = taken[:, -1]
+            inputs = torch.cat([sequence, previous], dim=-1)
+        outputs = []
+        for t in range(steps):
+            h, c = self.memory_cell(inputs[:, t].reshape(count * fighters, -1), (h, c))
+            outputs.append(h.view(count, fighters, -1))
+        hidden = torch.stack(outputs, dim=1).reshape(count * steps, fighters, -1)
+        rows = [h.view(count, fighters, -1), c.view(count, fighters, -1)]
+        if self.remembers_action:
+            # 1時刻だけ進めたときは、行動を選んだ後に with_action で書き込む
+            row = torch.zeros_like(rows[0])
+            if last_action is not None:
+                row[..., : last_action.shape[-1]] = last_action
+            rows.append(row)
+        return query + self.memory_out(hidden), torch.stack(rows, dim=1)
+
     def forward(
-        self, obs: dict, privileged: dict | None = None, detach_value_input: bool = False
+        self,
+        obs: dict,
+        privileged: dict | None = None,
+        detach_value_input: bool = False,
+        state: torch.Tensor | None = None,
+        sequence_length: int | None = None,
+        actions: dict[str, torch.Tensor] | None = None,
     ) -> PolicyOutput:
         """観測から行動の分布のパラメータと価値を出す。
 
@@ -291,6 +471,12 @@ class PolicyNetwork(nn.Module):
                 (B, 枠, 特徴量) と (B, 枠)。None なら価値を出さない。
             detach_value_input: True なら、価値の計算に使う State Encoder の出力を切り離す。
                 価値の損失の勾配が Actor と共有の Encoder に流れなくなる(価値のウォームアップ用)。
+            state: 前の時刻の記憶 (系列の数, 2, 機体, memory_size)。None ならゼロ(試合の始め)。
+                記憶を持たないネットワークでは無視する。
+            sequence_length: 観測を系列として扱うときの長さ。観測は系列ごとに時刻順に並べ、
+                B = 系列の数 × sequence_length にする。None なら各観測を1時刻として扱う。
+            actions: 観測と同じ並びの、各時刻で選んだ行動。前の行動を持つネットワークで系列を
+                流すときに要る(``_remember``)。
 
         Returns:
             行動の分布のパラメータと価値。
@@ -308,6 +494,9 @@ class PolicyNetwork(nn.Module):
         # 全機が撃墜されていると key が空になり NaN になるので、そのときは mask しない
         query_pad = ~fighter_valid & fighter_valid.any(dim=1, keepdim=True)
         query = self.query_proj(memory[:, self.own_slice])
+        new_state = None
+        if self.memory_cell is not None:
+            query, new_state = self._remember(query, state, sequence_length, actions)
         for layer in self.decoder:
             query = layer(query, query_pad, memory, ~valid)
         query = self.decoder_norm(query)
@@ -325,6 +514,10 @@ class PolicyNetwork(nn.Module):
             # 列0(撃たない)は target_in_range でも真なので、選べる選択肢は必ず残る
             legal = legal & obs["target_in_range"]
         target = torch.where(legal, target, torch.full_like(target, ILLEGAL_LOGIT))
+        if self.config.fire_rnorm_max is not None:
+            target = _fold_far_targets(
+                target, legal, obs["tokens"]["track"], self.config.fire_rnorm_max
+            )
 
         value = None
         if privileged is not None:
@@ -337,7 +530,7 @@ class PolicyNetwork(nn.Module):
                 [shared[:, 0], _masked_mean(shared, valid), _masked_mean(p, p_valid)], dim=-1
             )
             value = self.value_head(features).squeeze(-1).float()
-        return PolicyOutput(yaw=yaw, accel=accel, target=target, value=value)
+        return PolicyOutput(yaw=yaw, accel=accel, target=target, value=value, state=new_state)
 
 
 def value_parameters(model: PolicyNetwork) -> list[nn.Parameter]:
@@ -426,8 +619,40 @@ def sample(out: PolicyOutput, deterministic: bool = False) -> dict[str, torch.Te
     return {"motion": motion, "yaw": yaw, "target": target}
 
 
+def apply_forced(
+    action: dict[str, torch.Tensor], forced: torch.Tensor | None, num_yaw: int
+) -> dict[str, torch.Tensor]:
+    """ルールが向きと加減速を決めた機体の行動を、実際に実行される値に置き換える。
+
+    Args:
+        action: sample が返した行動。
+        forced: (B, 機体, 3) の [ルールが決めたか, yaw, accel]。None なら置き換えない。
+        num_yaw: 旋回率の選択肢の数。
+
+    Returns:
+        置き換えた行動。``yaw`` はルールの値に最も近い選択肢の番号。
+    """
+    if forced is None:
+        return action
+    flag = forced[..., 0] > 0.5
+    motion = torch.where(
+        flag[..., None], forced[..., 1:3].to(action["motion"].dtype), action["motion"]
+    )
+    values = yaw_values(num_yaw, forced.device)
+    nearest = (forced[..., 1, None] - values).abs().argmin(dim=-1)
+    return {**action, "motion": motion, "yaw": torch.where(flag, nearest, action["yaw"])}
+
+
+def _motion_valid(fighter_valid: torch.Tensor, forced: torch.Tensor | None) -> torch.Tensor:
+    # 向きと加減速をルールが決めた機体は、モデルが選んでいないので確率と entropy に入れない
+    return fighter_valid if forced is None else fighter_valid & (forced[..., 0] <= 0.5)
+
+
 def log_prob(
-    out: PolicyOutput, action: dict[str, torch.Tensor], fighter_valid: torch.Tensor
+    out: PolicyOutput,
+    action: dict[str, torch.Tensor],
+    fighter_valid: torch.Tensor,
+    forced: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """行動の log prob を、生存している機体の分だけ足す。
 
@@ -438,6 +663,7 @@ def log_prob(
         out: ネットワークの出力。
         action: sample が返した形の行動(``motion`` の加減速と ``yaw``、``target`` を使う)。
         fighter_valid: (B, 機体) の bool。観測の時点で生存していた機体。
+        forced: 観測の ``forced``。ルールが決めた機体は、射撃目標の分だけを足す。
 
     Returns:
         (B,) の log prob。
@@ -445,11 +671,14 @@ def log_prob(
     unit = ((action["motion"][..., 1] + 1.0) / 2.0).clamp(BETA_EPS, 1.0 - BETA_EPS)
     per_fighter = _accel_distribution(out).log_prob(unit)
     per_fighter = per_fighter + _categorical(out.yaw).log_prob(action["yaw"])
-    per_fighter = per_fighter + _categorical(out.target).log_prob(action["target"])
-    return (per_fighter * fighter_valid.to(per_fighter.dtype)).sum(-1)
+    per_fighter = per_fighter * _motion_valid(fighter_valid, forced).to(per_fighter.dtype)
+    target = _categorical(out.target).log_prob(action["target"])
+    return (per_fighter + target * fighter_valid.to(target.dtype)).sum(-1)
 
 
-def entropy(out: PolicyOutput, fighter_valid: torch.Tensor) -> torch.Tensor:
+def entropy(
+    out: PolicyOutput, fighter_valid: torch.Tensor, forced: torch.Tensor | None = None
+) -> torch.Tensor:
     """行動の分布の entropy を、生存している機体の分だけ足す。
 
     Args:
@@ -461,5 +690,6 @@ def entropy(out: PolicyOutput, fighter_valid: torch.Tensor) -> torch.Tensor:
     """
     per_fighter = _accel_distribution(out).entropy()
     per_fighter = per_fighter + _categorical(out.yaw).entropy()
-    per_fighter = per_fighter + _categorical(out.target).entropy()
-    return (per_fighter * fighter_valid.to(per_fighter.dtype)).sum(-1)
+    per_fighter = per_fighter * _motion_valid(fighter_valid, forced).to(per_fighter.dtype)
+    target = _categorical(out.target).entropy()
+    return (per_fighter + target * fighter_valid.to(target.dtype)).sum(-1)

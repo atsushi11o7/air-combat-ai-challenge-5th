@@ -18,6 +18,8 @@ flowchart TB
         enc["State Encoder<br>Pre-LN Transformer ×3<br>無効な枠は key から外す"]
         mem["memory<br>(B, 53, 128)"]
         q["query 4個<br>自機 token の出力 → 線形層"]
+        lstm["記憶 LSTM(機体ごと)<br>入力: query + 前の行動(つなげる)<br>記憶 (h, c) を次の時刻へ持ち越す"]
+        act["行動をサンプリング"]
         dec["Query Decoder ×2"]
         yaw["旋回率 head<br>21択の logit<br>(B, 4, 21)"]
         accel["加減速 head<br>Beta の (α, β)<br>(B, 4, 2)"]
@@ -35,12 +37,16 @@ flowchart TB
     obs --> emb --> enc
     cls --> enc
     enc --> mem
-    mem -- "own の枠" --> q --> dec
+    mem -- "own の枠" --> q --> lstm --> dec
     mem -- "cross-attention" --> dec
     dec --> yaw
     dec --> accel
     dec --> nofire --> target
     dec --> pointer --> target
+    yaw --> act
+    accel --> act
+    target --> act
+    act -. "選んだ行動を次の時刻へ" .-> lstm
     mem -- "track の枠" --> pointer
     mem -- "[CLS] と平均" --> value
     priv --> penc -- "平均" --> value
@@ -83,6 +89,45 @@ flowchart TB
 - self-attention で、機体どうしの役割の違い(誰がどの敵を狙うかなど)を調整する
 - 全機が撃墜されると self-attention の key が空になり NaN になるので、そのときだけ mask を外す(出力は log prob で除くので使われない)
 - 2層の後に LayerNorm
+
+## 記憶(LSTM、任意)
+
+機体ごとの query を Query Decoder に渡す前に LSTM に通す。観測は1時点だけなので、レーダの覆域(機首から±90度)の外に出た敵や、確率的な探知で一時的に見えなくなった敵を覚えていられないため。Encoder の出力の memory(上の図の (B, 53, 128))とは別物。
+
+- 有無は `ModelConfig.memory_size` で決まる。0(既定)なら LSTM を持たず、記憶を入れる前のネットワークと同じ。BC と、記憶を入れる前の PPO のチェックポイントは0。PPO の学習では `memory.size`(`training/conf/ppo.yaml`、既定 128)で次元を指定して足す。再開では `last.pt` の構造のまま続ける
+- 記憶を持つときは、旋回率・加減速・撃たない・射撃目標のどの head も、LSTM を通した query から出す。どの判断も、それまでの観測を踏まえたものになる。ただし航跡 token と Encoder は1時点の観測だけを見る(記憶を持つのは自機の query だけ)
+
+```mermaid
+flowchart LR
+    prevh["t-1 の記憶 (h, c)"]
+    preva["t-1 に選んだ行動 (23)"]
+    q["query (128)"]
+    cat["つなげる (151)"]
+    lstm["LSTMCell<br>4機で共有、機体ごとに記憶"]
+    out["線形層(0で初期化)"]
+    add(("+"))
+    dec["Query Decoder → 各 head"]
+    sample["行動をサンプリング"]
+    nexth["t+1 へ: 記憶 (h, c)"]
+    nexta["t+1 へ: 選んだ行動"]
+    preva --> cat
+    q --> cat --> lstm
+    prevh --> lstm
+    lstm --> out --> add
+    q --> add --> dec --> sample
+    lstm -.-> nexth
+    sample -.-> nexta
+```
+
+- 記憶は (B, 2, 4, memory_size) の h と c(前の行動を持つときは3行目に前の行動を入れて (B, 3, 4, memory_size))。試合の始めはゼロ
+- 前の行動(`memory.action`、既定 true): 前の時刻に選んだ旋回率の選択肢の one-hot(21)・加減速(1)・撃ったか(1)を、query につなげて LSTM の入力にする。行動は確率的に選ぶので、どれが選ばれたかは観測からは分からないため。記憶の3行目に持ち回る(`PolicyNetwork.with_action`)
+  - 射撃目標の番号は入れない(航跡の枠の並びは時刻ごとに変わり、番号の意味が保てない)
+  - 学習の系列では、系列の頭は収集のときの記憶の3行目、2時刻目からはバッチの1つ前の行動を使う(`forward` の `actions`)。収集とずれると PPO の確率の比が狂う
+- 記憶の出力を query に足す線形層を0で初期化する。記憶を持たないチェックポイントを読み込んだ直後は、記憶がないときと出力が一致する(`training.ppo.train.load_initial_model` の `memory_size`)
+- Critic は記憶を使わない(特権情報で状態がほぼ分かるため)
+- 推論では、`NeuralPolicy` と学習の `Learner` が `(枠, 試合)` ごとに記憶を持ち回る。枠はワーカーと Agent(学習では陣営)。同じ枠に別の試合の観測が来たら記憶ゼロからやり直す。提出物の `NeuralStandalonePolicy` は Agent の名前ごとに持ち、`reset`(試合の始め)で消す
+- 学習では、軌跡を `sequence_length` ステップずつの系列に区切り、前に `burn_in` ステップを足して流す(`training.ppo.buffer.make_sequences`)。burn-in は記憶を作り直すためのもので、損失には入れない。ただし勾配は止めないので、後ろの系列の損失から記憶を通って burn-in の区間まで流れる(記憶が前の情報を持ち越すことを、最大 `burn_in + sequence_length` ステップ遡って学べる)。系列の頭の記憶は収集のときのものを使う(収集では系列の頭になるステップの記憶だけを残す)
+- 記憶の入出力を CUDA Graphs に載せていないので、記憶を持つネットワークの収集では CUDA Graphs を使わない
 
 ## head(出力)
 

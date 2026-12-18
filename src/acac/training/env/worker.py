@@ -45,8 +45,20 @@ def team_of(agent_name: str) -> str:
     return agent_name.split("_", 1)[0]
 
 
+# 護衛対象機を守った撃墜とみなす、撃墜時の敵の戦闘機と自陣営の護衛対象機の水平距離 [m]。
+# BenchMark の発射の多くは 50〜60km から(u100 との20試合の実測)なので、それより少し外側
+GUARD_RADIUS = 60_000.0
+
+
 def _empty_pending() -> dict[str, float]:
-    return {"reward": 0.0, "kills": 0, "losses": 0, "shaping": 0.0, "shaping_terms": {}}
+    return {
+        "reward": 0.0,
+        "kills": 0,
+        "losses": 0,
+        "guard_kills": 0,
+        "shaping": 0.0,
+        "shaping_terms": {},
+    }
 
 
 @dataclass
@@ -62,7 +74,8 @@ class StepOutput:
         rewards: 陣営ごとの、前回その陣営に返してから今回までの報酬。試合の終了時に
             「得点 − 0.5」が入り、途中は0。観測のある陣営(試合の終了時は remote の全陣営)だけ。
         events: 陣営ごとの、前回その陣営に返してから今回までの ``kills``(敵の戦闘機が減った数)、
-            ``losses``(自陣営の戦闘機が減った数)、``shaping``(途中の報酬。shaping.py)と
+            ``losses``(自陣営の戦闘機が減った数)、``guard_kills``(``kills`` のうち、撃墜時に
+            自陣営の護衛対象機から ``GUARD_RADIUS`` 以内にいた敵の数)、``shaping``(途中の報酬。shaping.py)と
             ``shaping_terms``(``shaping`` の報酬のモデルごとの内訳。ログ用)。途中の報酬は学習側で
             ``shaping`` に重みを掛けて rewards に足す。rewards と同じ陣営だけ。
         privileged: reset で privileged=True にしたとき、観測のある remote の陣営ごとの特権情報
@@ -216,6 +229,7 @@ class Worker:
         self._begin_scoring()
         self.assets = AssetIndex(self.env.manager)
         self.alive = self.assets.fighters_alive()
+        self.alive_names = self.assets.fighter_names_alive()
         self.shaping_totals = shaping_totals(self.env.manager, self.remote)
         self.pending = {t: _empty_pending() for t in self.remote}
         output = self._advance(None)
@@ -302,11 +316,16 @@ class Worker:
     def _count_events(self):
         """戦闘機の生存数の変化を、remote の陣営の撃墜・被撃墜として数える。"""
         alive = self.assets.fighters_alive()
+        if alive == self.alive:
+            return
+        guard = self.assets.guard_kills(self.alive_names, GUARD_RADIUS)
         for team in self.remote:
             enemy = next(t for t in TEAMS if t != team)
             self.pending[team]["kills"] += self.alive[enemy] - alive[enemy]
             self.pending[team]["losses"] += self.alive[team] - alive[team]
+            self.pending[team]["guard_kills"] += guard[team]
         self.alive = alive
+        self.alive_names = self.assets.fighter_names_alive()
 
     def _attach(self, output: StepOutput, teams: set[str]) -> StepOutput:
         """返す陣営の報酬・出来事(と特権情報)を出力に付け、溜めていた分を0に戻す。"""
@@ -314,7 +333,8 @@ class Worker:
             pending = self.pending[team]
             output.rewards[team] = pending["reward"]
             output.events[team] = {
-                k: pending[k] for k in ("kills", "losses", "shaping", "shaping_terms")
+                k: pending[k]
+                for k in ("kills", "losses", "guard_kills", "shaping", "shaping_terms")
             }
             self.pending[team] = _empty_pending()
         if self.with_privileged and not output.done:

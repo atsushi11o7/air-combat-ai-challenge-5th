@@ -85,7 +85,10 @@ def respond(
         groups.setdefault(id(policy), (policy, []))[1].append(request)
     responses: dict[int, tuple[int, int, dict[str, Any]]] = {}
     for policy, group in groups.values():
-        actions = policy.act([r.obs for r in group])
+        # 記憶を持つ Policy は、ワーカーと Agent ごとに試合の中で記憶を持ち回る
+        actions = policy.act(
+            [r.obs for r in group], [((r.worker, r.agent), r.episode) for r in group]
+        )
         for request, action in zip(group, actions, strict=True):
             episode, step, agents = responses.setdefault(
                 request.worker, (request.episode, request.step, {})

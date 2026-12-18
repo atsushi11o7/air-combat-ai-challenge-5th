@@ -32,7 +32,7 @@ from .buffer import Batch, build_batch
 from .collector import BackgroundCollector
 from .league import League, LeagueConfig
 from .losses import LossConfig
-from .rollout import SELF_PLAY
+from .rollout import SELF_PLAY, EventRewards
 from .update import UpdateConfig, ppo_update, value_warmup
 
 ANCHOR = "anchor"
@@ -76,7 +76,12 @@ def _git_commit() -> str:
     return commit + ("-dirty" if git("status", "--porcelain", "--untracked-files=no") else "")
 
 
-def load_initial_model(path: Path, device: torch.device) -> tuple[PolicyNetwork, dict]:
+def load_initial_model(
+    path: Path,
+    device: torch.device,
+    memory_size: int | None = None,
+    memory_action: bool | None = None,
+) -> tuple[PolicyNetwork, dict]:
     """BC か PPO のチェックポイントから、Critic を持つネットワークを作る。
 
     BC のチェックポイントには Critic がないので、Critic は初期値のまま足す。PPO のチェックポイント
@@ -86,21 +91,53 @@ def load_initial_model(path: Path, device: torch.device) -> tuple[PolicyNetwork,
     Args:
         path: BC か PPO のチェックポイント。
         device: 置くデバイス。
+        memory_size: 記憶(LSTM)の次元。None ならチェックポイントの設定のまま。記憶を持たない
+            チェックポイントに記憶を足すときは、記憶の部分は初期値のまま(出力に足す線形層が0なので、
+            読み込んだ直後の出力は元のネットワークと一致する)。
+        memory_action: 前の行動を記憶(LSTM)の入力につなげるか。None ならチェックポイントの設定のまま。
+            LSTM の入力の次元が変わるので、記憶を持つチェックポイントでは変えられない(記憶を
+            持たないチェックポイントに、前の行動つきの記憶を足すことはできる)。
 
     Returns:
         ネットワークと、読み込んだ Actor の重み(L2 の罰の基準。Critic のパラメータは含まない)。
 
     Raises:
-        ValueError: チェックポイントに Actor の一部が欠けている場合。
+        ValueError: チェックポイントに Actor の一部が欠けている場合と、記憶を持つチェックポイントを
+            記憶なし(``memory_size=0``)で読もうとした場合。
     """
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    config = ModelConfig(**{**checkpoint["model_config"], "privileged_dims": PRIVILEGED_DIMS})
+    overrides = {"privileged_dims": PRIVILEGED_DIMS}
+    if memory_size is not None:
+        overrides["memory_size"] = memory_size
+    if memory_action is not None:
+        overrides["memory_action"] = memory_action
+    config = ModelConfig(**{**checkpoint["model_config"], **overrides})
+    if config.memory_size == 0:
+        # 前の行動は記憶の入力なので、記憶を持たないネットワークには足さない
+        config.memory_action = False
+    saved = checkpoint["model_config"]
+    if (
+        saved.get("memory_size", 0) > 0
+        and config.memory_size > 0
+        and config.memory_action != saved.get("memory_action", False)
+    ):
+        raise ValueError(
+            "記憶を持つチェックポイントの、前の行動の有無(memory.action)は変えられない"
+            f"(LSTM の入力の次元が変わるため): {path}"
+        )
     model = PolicyNetwork(config)
     missing, unexpected = model.load_state_dict(checkpoint["state_dict"], strict=False)
     critic = {
         n for n, p in model.named_parameters() if any(p is q for q in value_parameters(model))
     }
-    if unexpected or set(missing) - critic:
+    # 記憶の部分も、記憶を持たないチェックポイントにはないので初期値のまま足す
+    memory = {n for n, _ in model.named_parameters() if n.startswith("memory_")}
+    if any(n.startswith("memory_") for n in unexpected):
+        raise ValueError(
+            "記憶(LSTM)を持つチェックポイントは、記憶なし(memory.size: 0)では読み込めない"
+            f"(学習した記憶を捨てることになるため): {path}"
+        )
+    if unexpected or set(missing) - critic - memory:
         raise ValueError(f"BC の重みが合わない: 欠け {missing}、余り {unexpected}")
     model.to(device)
     reference = {
@@ -121,14 +158,17 @@ def _snapshot(model: PolicyNetwork, update: int, **extra) -> dict[str, Any]:
     }
 
 
-def _frozen(model: PolicyNetwork, label: str, device) -> Entrant:
-    return Entrant("token", label, NeuralPolicy(copy.deepcopy(model), device))
+def _frozen(
+    model: PolicyNetwork, label: str, device, player: str, deterministic: bool = False
+) -> Entrant:
+    return Entrant(player, label, NeuralPolicy(copy.deepcopy(model), device, deterministic))
 
 
 def _opponent_kind(label: str) -> str:
-    if label == SELF_PLAY:
-        return SELF_PLAY
-    return ANCHOR if label == ANCHOR else POOL
+    if label in (SELF_PLAY, ANCHOR):
+        return label
+    # BenchMark の相手の label は player 名(league.py)
+    return label if label.startswith("benchmark") else POOL
 
 
 def _rss_gb() -> float:
@@ -142,19 +182,29 @@ def _rss_gb() -> float:
     return float("nan")
 
 
-def _collect_metrics(collected) -> dict[str, float]:
+def _collect_metrics(collected) -> dict[str, Any]:
     """試合の結果を、相手の種類ごとの得点と、撃墜・被撃墜の数にまとめる。"""
-    metrics: dict[str, float] = {}
+    metrics: dict[str, Any] = {}
     by_kind = defaultdict(list)
     for result in collected.results:
-        by_kind[_opponent_kind(result["opponent"])].append(result["scores"][result["side"]])
-    for kind, scores in by_kind.items():
-        metrics[f"matches_{kind}"] = len(scores)
+        by_kind[_opponent_kind(result["opponent"])].append(result)
+    for kind, results in by_kind.items():
+        metrics[f"matches_{kind}"] = len(results)
         if kind != SELF_PLAY:
-            metrics[f"score_{kind}"] = float(np.mean(scores))
+            metrics[f"score_{kind}"] = float(np.mean([r["scores"][r["side"]] for r in results]))
+            # 学習中の BenchMark などとの成績を、評価を待たずに追えるよう勝敗も残す
+            metrics[f"record_{kind}"] = [
+                sum(r["winner"] == r["side"] for r in results),
+                sum(r["winner"] not in TEAMS for r in results),
+                sum(r["winner"] in TEAMS and r["winner"] != r["side"] for r in results),
+            ]
     trajectories = collected.trajectories
+    # *_per_match は学習中のモデルの1陣営・1試合あたり(軌跡あたり)。自己対戦の1試合からは両陣営の
+    # 2本、BenchMark などとの試合からは1本を数える
     metrics["kills_per_match"] = float(np.mean([t.kills for t in trajectories]))
     metrics["losses_per_match"] = float(np.mean([t.losses for t in trajectories]))
+    metrics["guard_kills_per_match"] = float(np.mean([t.guard_kills for t in trajectories]))
+    metrics["event_reward_per_match"] = float(np.mean([t.event_reward for t in trajectories]))
     # 重みを掛ける前の途中の報酬(重みが0の更新では計算しないので0)。外れ値を追えるよう、
     # 軌跡ごとの最小・最大、報酬のモデルごとの平均、大きさの上位の軌跡の内訳も残す
     shaping = np.array([t.shaping for t in trajectories])
@@ -203,6 +253,8 @@ def evaluate(
     num_matches: int,
     seed: int,
     device,
+    learner_player: str = "token",
+    deterministic: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """今のモデルを相手ごとに戦わせて集計する。カードは毎回同じ seed で作る(評価どうしを比べるため)。
 
@@ -213,11 +265,13 @@ def evaluate(
         num_matches: 相手ごとの試合数。
         seed: 対戦カードの seed。
         device: 推論のデバイス。
+        learner_player: 今のモデルが使う player 名。
+        deterministic: 今のモデルの行動を代表値にするか。相手の選び方は変えない。
 
     Returns:
         相手の名前ごとの集計(arena.summarize の形)。
     """
-    player = _frozen(model, "current", device)
+    player = _frozen(model, "current", device, learner_player, deterministic)
     return {
         name: summarize(
             run_matches(player, opponent, num_matches, env.num_workers, seed, log=_quiet, env=env)
@@ -244,6 +298,7 @@ def _decide_promotion(
     device,
     log,
     update: int,
+    learner_player: str = "token",
 ) -> tuple[bool, dict[str, dict[str, Any]] | None]:
     """昇格させるかを決める。
 
@@ -270,7 +325,16 @@ def _decide_promotion(
     if not confirm_matches:
         return True, None
     rivals = {k: v for k, v in targets.items() if k in ("best", ANCHOR)}
-    confirm = evaluate(env, model, rivals, confirm_matches, eval_config["seed"] + 1, device)
+    confirm = evaluate(
+        env,
+        model,
+        rivals,
+        confirm_matches,
+        eval_config["seed"] + 1,
+        device,
+        learner_player,
+        eval_config.get("deterministic", False),
+    )
     confirm_scores = {name: s["mean_score"] for name, s in confirm.items()}
     log(f"[確認 {update}] " + " ".join(f"{n} {s:.3f}" for n, s in confirm_scores.items()))
     return _passes_promotion(confirm_scores, eval_config), confirm
@@ -299,10 +363,35 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     torch.manual_seed(config["seed"])
 
     init = Path(config["init"])
-    model, reference = load_initial_model(init, device)
-    if config.get("range_mask") is not None:
+    memory_config = config.get("memory") or {}
+    memory_size = memory_config.get("size")
+    memory_action = memory_config.get("action")
+    range_mask = config.get("range_mask")
+    fire_rnorm_max = config.get("fire_rnorm_max")
+    state = None
+    if resume:
+        state = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
+        # 構造は再開先のスナップショットに合わせる。設定の memory.size や range_mask を書き忘れても、
+        # 書き換えても、途中までの学習と同じネットワークで続ける
+        memory_size = state["model_config"].get("memory_size", 0)
+        memory_action = state["model_config"].get("memory_action", False)
+        range_mask = state["model_config"].get("range_mask")
+        fire_rnorm_max = state["model_config"].get("fire_rnorm_max")
+    model, reference = load_initial_model(init, device, memory_size, memory_action)
+    # 記憶を持つネットワークは、軌跡を系列に区切って学習する
+    sequence = (
+        (memory_config["sequence_length"], memory_config["burn_in"])
+        if model.memory_cell is not None
+        else None
+    )
+    if range_mask is not None:
         # 初期値のチェックポイントの設定を上書きする。スナップショットにも残り、提出物も同じ mask になる
-        model.config.range_mask = bool(config["range_mask"])
+        model.config.range_mask = bool(range_mask)
+    if fire_rnorm_max is not None:
+        model.config.fire_rnorm_max = float(fire_rnorm_max)
+    event_rewards = EventRewards(**(config.get("event_rewards") or {}))
+    # 学習中のモデル(と、その過去の重み)が使う player。token_open は開始直後のルールを使う
+    learner_player = config.get("learner_player", "token")
     loss_config = LossConfig(**config["loss"])
     update_config = UpdateConfig(**config["update"])
     critic_update_config = UpdateConfig(**{**config["update"], **config["warmup"]["update"]})
@@ -315,15 +404,16 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     league = League(
         LeagueConfig(**config["league"]),
         anchor,
-        lambda path: Entrant("token", f"{POOL}:{Path(path).stem}", NeuralPolicy.load(path, device)),
+        lambda path: Entrant(
+            learner_player, f"{POOL}:{Path(path).stem}", NeuralPolicy.load(path, device)
+        ),
     )
     rng = np.random.default_rng(config["seed"])
     update = 0
     best = {"path": str(init), "update": None}
 
     generator = torch.Generator().manual_seed(config["seed"])
-    if resume:
-        state = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
+    if state is not None:
         model.load_state_dict(state["state_dict"])
         optimizer.load_state_dict(state["optimizer"])
         critic_optimizer.load_state_dict(state["critic_optimizer"])
@@ -333,6 +423,10 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
             generator.set_state(state["minibatch_rng"])
         update, best = state["update"], state["best"]
         log(f"再開: 更新 {update} 回目から、best は {best['path']}")
+        # 再開時に変えられる設定(報酬の重み、lr、相手の割合など)が、どの更新から効いたか追えるよう残す
+        (out_dir / f"config_u{update:05d}.json").write_text(
+            json.dumps(config, indent=2, ensure_ascii=False)
+        )
     else:
         (out_dir / "config.json").write_text(json.dumps(config, indent=2, ensure_ascii=False))
     with open(out_dir / "commit.txt", "a") as f:
@@ -340,12 +434,12 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     best_entrant = (
         anchor
         if best["update"] is None
-        else Entrant("token", "best", NeuralPolicy.load(Path(best["path"]), device))
+        else Entrant(learner_player, "best", NeuralPolicy.load(Path(best["path"]), device))
     )
 
     collector = BackgroundCollector(model, device, cuda_graphs=config.get("cuda_graphs", False))
     async_collect = config.get("async_collect", False)
-    if resume:
+    if state is not None:
         if "torch_rng" in state:
             torch.set_rng_state(state["torch_rng"])
         if device.type == "cuda" and state.get("cuda_rng") is not None:
@@ -363,7 +457,10 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 seed=config["seed"] * 1_000_003 + index,
                 shaping_weight=weight,
                 penalty_loss_reward=config.get("penalty_loss_reward", 0.0),
+                sequence=sequence,
+                event_rewards=event_rewards,
                 log=_quiet,
+                learner_player=learner_player,
             )
             return weight
 
@@ -386,7 +483,12 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 weight = start_collect(following)
             collect_metrics = _collect_metrics(collected)
             batch, dropped = build_batch(
-                collected.trajectories, config["gamma"], config["lam"], device
+                collected.trajectories,
+                config["gamma"],
+                config["lam"],
+                device,
+                sequence=sequence,
+                memory_shape=(None if sequence is None else tuple(model.initial_state(1)[0].shape)),
             )
             rss_gb = _rss_gb()
             # 次の収集の記録と同時に持たないよう、すぐに手放す(メインプロセスのメモリの上限のため)
@@ -446,11 +548,18 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                 for name in config["eval"]["benchmarks"]:
                     targets[name] = name
                 summaries = evaluate(
-                    env, model, targets, config["eval"]["matches"], config["eval"]["seed"], device
+                    env,
+                    model,
+                    targets,
+                    config["eval"]["matches"],
+                    config["eval"]["seed"],
+                    device,
+                    learner_player,
+                    config["eval"].get("deterministic", False),
                 )
                 scores = {name: s["mean_score"] for name, s in summaries.items()}
                 promoted, confirm = _decide_promotion(
-                    env, model, targets, scores, config["eval"], device, log, update
+                    env, model, targets, scores, config["eval"], device, log, update, learner_player
                 )
                 if confirm is not None:
                     result["confirm"] = confirm
@@ -458,7 +567,7 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
                     promoted_snapshot = _snapshot(model, update, eval=summaries, confirm=confirm)
                     path = out_dir / f"best-u{update:05d}.pt"
                     best = {"path": str(path), "update": update}
-                    best_entrant = _frozen(model, "best", device)
+                    best_entrant = _frozen(model, "best", device, learner_player)
                 result["eval"] = {name: s for name, s in summaries.items()}
                 result["promoted"] = promoted
                 log(
@@ -501,13 +610,20 @@ def run(config: dict[str, Any], out_dir: Path, log=print) -> dict[str, Any]:
     return result
 
 
+def _record(record: list[int] | None) -> str:
+    return "" if record is None else f"({record[0]}勝{record[1]}分{record[2]}敗)"
+
+
 def _format(r: dict[str, Any]) -> str:
     scores = " ".join(
-        f"{k[len('score_') :]} {v:.3f}" for k, v in r.items() if k.startswith("score_")
+        f"{k[len('score_') :]} {v:.3f}" + _record(r.get(f"record_{k[len('score_') :]}"))
+        for k, v in r.items()
+        if k.startswith("score_")
     )
     text = (
         f"[{r['update']}] {r['phase']} {r['samples']} 件 {scores} "
-        f"撃墜 {r['kills_per_match']:.2f} 被撃墜 {r['losses_per_match']:.2f} "
+        f"撃墜 {r['kills_per_match']:.2f}(護衛 {r.get('guard_kills_per_match', 0.0):.2f}) "
+        f"被撃墜 {r['losses_per_match']:.2f} 撃墜の報酬 {r.get('event_reward_per_match', 0.0):.3f} "
         f"決着 {r['decided_rate']:.0%} 撃墜あり {r['kill_match_rate']:.0%} "
         f"失格 {r.get('end_penalty_rate', 0.0):.0%}(罰 {r.get('penalty_loss_per_match', 0.0):.3f}) "
         f"途中の報酬 {r['shaping_per_match']:.2f}×{r['shaping_weight']:g} "

@@ -11,7 +11,7 @@ from typing import Any
 import torch
 
 from ...evaluation.arena import Entrant
-from ...models.network import PolicyNetwork, collate, log_prob, sample
+from ...models.network import PolicyNetwork, apply_forced, collate, log_prob, sample
 from ..env.batching import gather, requests_of, respond, send_responses
 from ..env.matchmaking import MatchMaker
 from ..env.score import TEAMS
@@ -22,6 +22,43 @@ from .graphed import GraphedForward
 
 SELF_PLAY = "self"
 LEARNER_PLAYER = "token"
+
+
+@dataclass
+class EventRewards:
+    """撃墜・被撃墜に与える途中の報酬。試合の得点(勝敗)の差より十分小さくする。
+
+    撃墜の判定はシミュレータの内部の情報(学習時の Agent の外側)を使う。
+
+    Attributes:
+        kill: 敵の戦闘機を1機撃墜するごと。
+        loss: 自陣営の戦闘機が1機撃墜されるごと(負の値で罰)。
+        guard_kill: 撃墜した敵が、自陣営の護衛対象機の近く(worker.GUARD_RADIUS 以内)にいた場合に
+            ``kill`` に足す分。
+        outcome: 指定すると、試合の終わりの報酬をコンペの得点の代わりに、勝ち ``+outcome``、
+            負け ``-outcome``、引き分け 0 にする。None なら得点のまま。
+    """
+
+    kill: float = 0.0
+    loss: float = 0.0
+    guard_kill: float = 0.0
+    outcome: float | None = None
+
+    def terminal(self, winner: str, team: str, score_reward: float) -> float:
+        """試合の終わりの報酬。``score_reward`` はコンペの得点から作った報酬。"""
+        if self.outcome is None:
+            return score_reward
+        if winner not in TEAMS:
+            return 0.0
+        return self.outcome if winner == team else -self.outcome
+
+    def of(self, events: dict[str, Any]) -> float:
+        """ワーカーの出来事(``StepOutput.events`` の1陣営分)に対する報酬。"""
+        return (
+            self.kill * events["kills"]
+            + self.loss * events["losses"]
+            + self.guard_kill * events.get("guard_kills", 0)
+        )
 
 
 def disqualified(result: dict[str, Any], team: str) -> bool:
@@ -49,17 +86,27 @@ class MatchRecorder:
         shaping_weight: 途中の報酬(ワーカーの出力の events の ``shaping``)に掛ける重み。
         penalty_loss_reward: 場外ペナルティの累積で失格した陣営に、試合の得点に加えて与える報酬
             (負の値で罰)。双方失格の引き分けでは両陣営に与える。
+        sequence: 記憶を持つネットワークの学習の系列の (長さ, burn-in)。系列の頭(burn-in を含む)に
+            なるステップの記憶だけを残す(全ステップの記憶を残すとメモリが足りない)。None なら残さない。
+        event_rewards: 撃墜・被撃墜への途中の報酬。None なら与えない。
 
     Attributes:
         trajectories: 陣営ごとの記録。
     """
 
     def __init__(
-        self, teams: list[str], shaping_weight: float = 0.0, penalty_loss_reward: float = 0.0
+        self,
+        teams: list[str],
+        shaping_weight: float = 0.0,
+        penalty_loss_reward: float = 0.0,
+        sequence: tuple[int, int] | None = None,
+        event_rewards: EventRewards | None = None,
     ):
         self.teams = list(teams)
+        self.event_rewards = event_rewards or EventRewards()
         self.shaping_weight = shaping_weight
         self.penalty_loss_reward = penalty_loss_reward
+        self.sequence = sequence
         self.trajectories = {team: Trajectory() for team in self.teams}
 
     def receive(self, output: StepOutput):
@@ -78,10 +125,16 @@ class MatchRecorder:
             trajectory = self.trajectories[team]
             trajectory.kills += events["kills"]
             trajectory.losses += events["losses"]
+            trajectory.guard_kills += events.get("guard_kills", 0)
             trajectory.shaping += events["shaping"]
             for model, value in events.get("shaping_terms", {}).items():
                 trajectory.shaping_terms[model] = trajectory.shaping_terms.get(model, 0.0) + value
-            reward = output.rewards[team] + self.shaping_weight * events["shaping"]
+            event_reward = self.event_rewards.of(events)
+            trajectory.event_reward += event_reward
+            base = output.rewards[team]
+            if output.done and output.result is not None:
+                base = self.event_rewards.terminal(output.result["winner"], team, base)
+            reward = base + self.shaping_weight * events["shaping"] + event_reward
             if output.done and output.result is not None and disqualified(output.result, team):
                 reward += self.penalty_loss_reward
                 trajectory.penalty_loss += self.penalty_loss_reward
@@ -101,6 +154,7 @@ class MatchRecorder:
         action: dict,
         log_prob: float,
         value: float,
+        state=None,
     ):
         """学習中のモデルが行動を選んだステップを足す。報酬は次の出力で付く。
 
@@ -111,8 +165,13 @@ class MatchRecorder:
             action: 行動(``motion``、``yaw``、``target``)。
             log_prob: 行動の log prob。
             value: 価値。
+            state: このステップの観測の前の記憶 (2, 機体, memory_size)。記憶を持つときだけ渡す。
         """
         trajectory = self.trajectories[team]
+        if state is not None and self.sequence is not None:
+            length, burn_in = self.sequence
+            if (len(trajectory) + burn_in) % length == 0:
+                trajectory.states[len(trajectory)] = state
         trajectory.observations.append(obs)
         trajectory.privileged.append(privileged)
         trajectory.actions.append(action)
@@ -145,37 +204,68 @@ class Learner:
         self.model = model
         self.device = torch.device(device)
         self.lock = lock if lock is not None else contextlib.nullcontext()
+        # 記憶を持つネットワークは、記憶の入出力をグラフに載せていないので通常の推論にする
         self.graphed = (
             GraphedForward(model, self.device)
-            if cuda_graphs and self.device.type == "cuda"
+            if cuda_graphs and self.device.type == "cuda" and model.memory_cell is None
             else None
         )
+        # (ワーカー, 陣営) ごとの (試合, 記憶)。記憶を持つネットワークのときだけ使う
+        self.memories: dict[Any, tuple[Any, torch.Tensor]] = {}
 
     @torch.no_grad()
-    def act(self, observations: list[dict], privileged: list[dict]) -> list[dict[str, Any]]:
+    def act(
+        self, observations: list[dict], privileged: list[dict], keys: list[tuple] | None = None
+    ) -> list[dict[str, Any]]:
         """観測ごとに行動を選ぶ。
 
         Args:
             observations: TokenAgent の観測のリスト。
             privileged: 観測と同じ順の特権情報のリスト。
+            keys: 観測と同じ順の ``(枠, 試合)``(``NeuralPolicy.act`` と同じ)。記憶を持つ
+                ネットワークでは必須。
 
         Returns:
             観測と同じ順の辞書のリスト。``command``(ワーカーに送る行動)、``action``(記録する行動)、
-            ``log_prob``、``value`` を持つ。
+            ``log_prob``、``value`` を持つ。記憶を持つネットワークでは、この観測の前の記憶
+            ``state`` (2, 機体, memory_size) も持つ(学習の系列の始めの記憶に使う)。
+
+        Raises:
+            ValueError: 記憶を持つネットワークで keys を渡さなかった場合。
         """
         if not observations:
             return []
         with self.lock:
-            return self._act(observations, privileged)
+            return self._act(observations, privileged, keys)
 
-    def _act(self, observations: list[dict], privileged: list[dict]) -> list[dict[str, Any]]:
+    def _states(self, keys, count: int) -> torch.Tensor | None:
+        if self.model.memory_cell is None:
+            return None
+        if keys is None or len(keys) != count:
+            raise ValueError("記憶を持つネットワークには観測ごとの key が要る")
+        zero = self.model.initial_state(1, self.device)[0]
+        states = []
+        for slot, episode in keys:
+            stored = self.memories.get(slot)
+            states.append(stored[1] if stored is not None and stored[0] == episode else zero)
+        return torch.stack(states)
+
+    def _act(self, observations, privileged, keys) -> list[dict[str, Any]]:
+        state = self._states(keys, len(observations))
         if self.graphed is not None:
             obs, out = self.graphed(observations, privileged)
         else:
             obs = collate(observations, self.device)
-            out = self.model(obs, stack_tree(privileged, self.device))
-        action = sample(out)
-        logp = log_prob(out, action, obs["fighter_valid"]).cpu().numpy()
+            out = self.model(obs, stack_tree(privileged, self.device), state=state)
+        action = apply_forced(sample(out), obs.get("forced"), out.yaw.shape[-1])
+        states_in = None
+        if out.state is not None:
+            # 前の行動を持つネットワークでは、選んだ行動も次の時刻に持ち越す
+            new_state = self.model.with_action(out.state, action)
+            for (slot, episode), memory in zip(keys, new_state, strict=True):
+                self.memories[slot] = (episode, memory)
+            states_in = state.cpu().numpy()
+        logp = log_prob(out, action, obs["fighter_valid"], obs.get("forced")).cpu().numpy()
         value = out.value.cpu().numpy()
         action = {k: v.cpu().numpy() for k, v in action.items()}
         return [
@@ -184,6 +274,7 @@ class Learner:
                 "action": {k: v[i] for k, v in action.items()},
                 "log_prob": float(logp[i]),
                 "value": float(value[i]),
+                **({"state": states_in[i]} if states_in is not None else {}),
             }
             for i in range(len(observations))
         ]
@@ -205,12 +296,15 @@ class Collected:
     failures: int = 0
 
 
-def make_cards(opponents: list[Entrant | str], seed: int) -> list[dict[str, Any]]:
+def make_cards(
+    opponents: list[Entrant | str], seed: int, learner_player: str = LEARNER_PLAYER
+) -> list[dict[str, Any]]:
     """試合ごとの相手の指定から対戦カードを作る。学習中のモデルの陣営は試合ごとに入れ替える。
 
     Args:
         opponents: 試合ごとの相手。``"self"`` は自己対戦(両陣営とも学習中のモデル)。
         seed: 対戦カードの seed。
+        learner_player: 学習中のモデルが使う player 名。
 
     Returns:
         対戦カードのリスト。``side``、``opponent``、``learner_teams`` を足したもの。
@@ -220,8 +314,8 @@ def make_cards(opponents: list[Entrant | str], seed: int) -> list[dict[str, Any]
     for i, opponent in enumerate(opponents):
         side, other = TEAMS[i % 2], TEAMS[1 - i % 2]
         self_play = opponent == SELF_PLAY
-        player = LEARNER_PLAYER if self_play else opponent.player
-        card = maker.make({side: LEARNER_PLAYER, other: player})
+        player = learner_player if self_play else opponent.player
+        card = maker.make({side: learner_player, other: player})
         card["side"] = side
         card["opponent"] = SELF_PLAY if self_play else opponent.label
         card["learner_teams"] = sorted([side, other]) if self_play else [side]
@@ -236,8 +330,11 @@ def collect(
     seed: int,
     shaping_weight: float = 0.0,
     penalty_loss_reward: float = 0.0,
+    sequence: tuple[int, int] | None = None,
+    event_rewards: EventRewards | None = None,
     max_wait: float = 0.005,
     log=print,
+    learner_player: str = LEARNER_PLAYER,
 ) -> Collected:
     """試合を最後まで回して、学習中のモデルの記録を集める。
 
@@ -250,8 +347,11 @@ def collect(
         seed: 対戦カードの seed。
         shaping_weight: 途中の報酬の重み。0のときはワーカーで途中の報酬を計算しない。
         penalty_loss_reward: 失格した陣営への追加の報酬(``MatchRecorder`` を参照)。
+        sequence: 学習の系列の (長さ, burn-in)(``MatchRecorder`` を参照)。
+        event_rewards: 撃墜・被撃墜への途中の報酬(``MatchRecorder`` を参照)。
         max_wait: 観測をまとめるとき、最初の1件が届いてから待つ秒数の上限。
         log: 途中経過を出す関数。
+        learner_player: 学習中のモデルが使う player 名。
 
     Returns:
         集めた記録と試合の結果。
@@ -263,8 +363,14 @@ def collect(
         e.label: e for e in opponents if e != SELF_PLAY and getattr(e, "policy", None) is not None
     }
     learner.model.eval()
+    # 記憶は (ワーカー, 陣営) と試合の番号で引く。試合の番号はこの関数の中で数え直すので、前の
+    # 呼び出しの記憶を消しておく
+    learner.memories.clear()
+    for entrant in entrants.values():
+        if hasattr(entrant.policy, "reset"):
+            entrant.policy.reset()
     collected = Collected()
-    pending = list(reversed(make_cards(opponents, seed)))
+    pending = list(reversed(make_cards(opponents, seed, learner_player)))
     total = len(pending)
     running: dict[int, dict[str, Any]] = {}
     recorders: dict[int, MatchRecorder] = {}
@@ -280,7 +386,9 @@ def collect(
     def start(index):
         card = pending.pop()
         running[index] = card
-        recorders[index] = MatchRecorder(card["learner_teams"], shaping_weight, penalty_loss_reward)
+        recorders[index] = MatchRecorder(
+            card["learner_teams"], shaping_weight, penalty_loss_reward, sequence, event_rewards
+        )
         episodes[index] = episodes.get(index, -1) + 1
         steps[index] = 0
         env.reset(
@@ -332,6 +440,7 @@ def collect(
         outputs = learner.act(
             [r.obs for r in learner_requests],
             [privileged[(r.worker, r.agent)] for r in learner_requests],
+            [((r.worker, r.team), episodes[r.worker]) for r in learner_requests],
         )
         for request, out in zip(learner_requests, outputs, strict=True):
             recorders[request.worker].record(
@@ -341,6 +450,7 @@ def collect(
                 out["action"],
                 out["log_prob"],
                 out["value"],
+                out.get("state"),
             )
             episode, step, actions = responses.setdefault(
                 request.worker, (request.episode, request.step, {})

@@ -7,6 +7,9 @@ resume: null
 init: ${acac_interim:}/bc/yaw21_w10/20261209-033040/best.pt
 # anchor(相手の割合と昇格の条件)にするチェックポイント。null なら init と同じ
 anchor: null
+# 学習中のモデル(と過去の重み)が使う player。token_open は開始直後のルール(agents/opening.py)を使う。
+# anchor は常に token(ルールなし)
+learner_player: token
 seed: 0
 device: cuda
 # 物理8コアで、収集が最も速かった数(16: 772、20: 849、24: 844 steps/s。実測)
@@ -44,14 +47,42 @@ shaping:
 # 場外ペナルティの累積で失格した陣営に、試合の得点(勝敗の差 ±0.5)に加えて与える報酬(負の値で罰)。
 # 失格は撃破による負けと同じ得点だが、場外に出ない相手(BenchMark)との差が大きいので重くできる
 penalty_loss_reward: 0.0
+# 撃墜・被撃墜への途中の報酬(training/ppo/rollout.py の EventRewards)。試合の得点(勝敗で ±0.1 以上)
+# より十分小さくする。guard_kill は、撃墜した敵が自陣営の護衛対象機から60km 以内にいた場合に足す分
+event_rewards:
+  kill: 0.0
+  loss: 0.0
+  guard_kill: 0.0
+  # 指定すると、勝敗の報酬をコンペの得点ではなく ±outcome にする(引き分けは0)
+  outcome: null
 league:
   self_play: 0.5
   pool: 0.3
   anchor: 0.2
   pool_size: 20
+  # BenchMark(ワーカーの中で動くルールベースの相手)の割合と種類。BenchMark との試合の学習の記録は
+  # 学習中のモデルの陣営の分だけなので、試合の割合より記録の割合は小さくなる
+  benchmark: 0.0
+  benchmark_players: [benchmark_fixed]
+# 機体ごとの記憶(LSTM、models/network.py の ModelConfig.memory_size)。記憶を持たないチェックポイント
+# から始めるときは記憶を足す。null なら初期値のチェックポイントの設定のまま、0 なら記憶なし(記憶を持つ
+# チェックポイントは 0 では読めない)。再開(resume)では last.pt の構造のまま続け、この値は使わない。
+# 軌跡は sequence_length ステップずつの系列に区切り、前に burn_in ステップを足して学習する。burn-in は
+# 損失には入れないが、勾配は後ろの系列の損失から記憶を通って burn-in の区間まで流れる
+memory:
+  size: 128
+  # 前の時刻の自機の行動(旋回率・加減速・撃ったか)を、query につなげて記憶(LSTM)の入力にする
+  # (ModelConfig.memory_action)。null なら初期値のチェックポイントの設定のまま。LSTM の入力の次元が
+  # 変わるので、記憶を持つチェックポイントから始めるときは、その設定と同じにすること
+  action: true
+  sequence_length: 32
+  burn_in: 16
 # 射程(目標が今の速度のまま飛び続けたときの Rmax)の外の航跡を射撃目標に選べなくする
 # (models/network.py の ModelConfig.range_mask)。null なら初期値のチェックポイントの設定のまま
 range_mask: null
+# 自機から見た rNorm がこの値以上の航跡を撃たず、その確率を「撃たない」にまとめる
+# (models/network.py の ModelConfig.fire_rnorm_max)。null なら初期値のチェックポイントの設定のまま
+fire_rnorm_max: null
 # 収集の推論の forward を CUDA Graphs で記録して再生する(training/ppo/graphed.py)
 cuda_graphs: true
 # 次の更新の収集を、今の更新(バッチ作り・PPO の更新)の間に別スレッドで回す(training/ppo/collector.py)。
@@ -65,6 +96,9 @@ eval:
   matches: 60
   # 昇格の条件を満たしたら、別のカード(seed + 1)のこの試合数で確かめ直す。null なら確かめない
   confirm_matches: 64
+  # 今のモデルの行動を代表値にするか(提出物の args.json の deterministic に合わせる)。学習の試合は
+  # 常に分布からサンプルする
+  deterministic: false
   # 評価のカードは毎回同じにする
   seed: 12345
   # 昇格の条件(今のモデルから見た平均得点)

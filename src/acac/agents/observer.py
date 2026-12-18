@@ -89,6 +89,7 @@ class TokenObserver:
             self._fighter(o, m, flying[i])
             for i, (o, m) in enumerate(zip(observables, motions, strict=True))
         )
+        self.fighters = fighters
         tracks = self._tracks(parents, observables, motions, fighters)
         # 自弾の目標は、枠に入れた順の航跡と truth で照合する
         slot_of = {str(t.truth): j for j, t in enumerate(self.tracks)}
